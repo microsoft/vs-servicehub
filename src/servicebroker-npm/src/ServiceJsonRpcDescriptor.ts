@@ -1,5 +1,5 @@
 import { Channel } from 'nerdbank-streams'
-import { MessageConnection, createMessageConnection, Message, ParameterStructures } from 'vscode-jsonrpc/node'
+import { ConnectionOptions, MessageConnection, createMessageConnection, Message, ParameterStructures } from 'vscode-jsonrpc/node'
 import { Formatters, MessageDelimiters } from './constants'
 import { ServiceMoniker } from './ServiceMoniker'
 import { RpcConnection, RpcEventServer, ServiceRpcDescriptor } from './ServiceRpcDescriptor'
@@ -69,7 +69,7 @@ export class ServiceJsonRpcDescriptor extends ServiceRpcDescriptor {
 	 * The options to use when creating a new MultiplexingStream as a prerequisite to establishing an RPC connection.
 	 */
 	private readonly multiplexingStreamOptions?: Readonly<MultiplexingStreamOptions>
-	private readonly connectionFactory: (stream: NodeJS.ReadableStream & NodeJS.WritableStream) => MessageConnection
+	private readonly connectionFactory: (stream: NodeJS.ReadableStream & NodeJS.WritableStream, options?: ConnectionOptions) => MessageConnection
 
 	/**
 	 * Initializes a new instance of the [ServiceJsonRpcDescriptor](#ServiceJsonRpcDescriptor) class
@@ -145,9 +145,11 @@ export class ServiceJsonRpcDescriptor extends ServiceRpcDescriptor {
 				throw new Error(`Utf8 is the only formatter supported while using HttpLikeHeaders.`)
 			}
 
-			this.connectionFactory = rw => createMessageConnection(new NodeStreamMessageReader(rw), new NodeStreamMessageWriter(rw))
+			this.connectionFactory = (rw, options) =>
+				createMessageConnection(new NodeStreamMessageReader(rw), new NodeStreamMessageWriter(rw), undefined, options)
 		} else if (messageDelimiter === MessageDelimiters.BigEndianInt32LengthHeader) {
-			this.connectionFactory = rw => createMessageConnection(new BE32MessageReader(rw, contentTypeDecoder), new BE32MessageWriter(rw, contentTypeEncoder))
+			this.connectionFactory = (rw, options) =>
+				createMessageConnection(new BE32MessageReader(rw, contentTypeDecoder), new BE32MessageWriter(rw, contentTypeEncoder), undefined, options)
 		} else {
 			throw new Error(`Unsupported message delimiter: ${messageDelimiter}.`)
 		}

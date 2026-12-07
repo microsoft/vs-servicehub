@@ -1,33 +1,36 @@
 import { Channel } from 'nerdbank-streams'
-import { MessageConnection } from 'vscode-jsonrpc'
+import { ConnectionOptions, Message, MessageConnection, MessageStrategy } from 'vscode-jsonrpc'
 import assert from 'assert'
 import { registerReleaseMarshaledObjectCallback } from './jsonRpc/MarshalableObject'
 
 /**
  * Constructs a message connection to a given pipe
- * @remarks The connection is disposed when the readable side ends or the transport closes.
+ * @remarks For a duplex stream, the connection is disposed when its message reader closes (at the end of the readable side)
+ * or when the transport closes, after any messages already received have been dispatched.
  * Disposing the connection also ends the writable side.
  * @param pipe The channel or duplex to use for communicating
+ * @param connectionFactory Creates the message connection over a stream, applying the given connection options.
  */
 export function constructMessageConnection(
 	pipe: Channel | NodeJS.ReadWriteStream,
-	connectionFactory: (stream: NodeJS.ReadableStream & NodeJS.WritableStream) => MessageConnection
+	connectionFactory: (stream: NodeJS.ReadableStream & NodeJS.WritableStream, options?: ConnectionOptions) => MessageConnection
 ): MessageConnection {
 	assert(pipe)
 
 	let rpc: MessageConnection
 	if (isReadWriteStream(pipe)) {
-		rpc = connectionFactory(pipe)
-		const disposeRpc = () => rpc.dispose()
-		// A half-open duplex can end its readable side without ever emitting 'close'.
-		pipe.once('end', disposeRpc)
-		pipe.once('close', disposeRpc)
+		const dispatchTracker = new MessageDispatchTracker()
+		rpc = connectionFactory(pipe, { messageStrategy: dispatchTracker })
+		const disposeWhenDrained = () => dispatchTracker.whenDrained(() => rpc.dispose())
+		pipe.once('close', disposeWhenDrained)
+		rpc.onClose(() => {
+			pipe.end()
+			disposeWhenDrained()
+		})
 		rpc.onDispose(() => {
-			pipe.off('end', disposeRpc)
-			pipe.off('close', disposeRpc)
+			pipe.off('close', disposeWhenDrained)
 			pipe.end()
 		})
-		rpc.onClose(() => pipe.end())
 	} else {
 		rpc = connectionFactory(pipe.stream)
 		pipe.completion.then(() => {
@@ -40,6 +43,48 @@ export function constructMessageConnection(
 	registerReleaseMarshaledObjectCallback(rpc)
 
 	return rpc
+}
+
+/**
+ * Observes dispatch of received messages so that disposal can wait until messages already queued by the connection are handled.
+ * @remarks vscode-jsonrpc queues each received message and dispatches it from a later `setImmediate` callback,
+ * scheduling the next dispatch as each message is handled. Disposing the connection discards that queue
+ * and rejects pending requests, which would lose responses that arrived just before the stream ended.
+ */
+class MessageDispatchTracker implements MessageStrategy {
+	private dispatchedSinceLastCheck = false
+	private drainedCallback?: () => void
+
+	/** @inheritdoc */
+	public handleMessage(message: Message, next: (message: Message) => void | Promise<void>): void | Promise<void> {
+		this.dispatchedSinceLastCheck = true
+		return next(message)
+	}
+
+	/**
+	 * Invokes a callback once no further received messages remain to be dispatched.
+	 * @param callback The callback to invoke. Only the first callback registered is used.
+	 */
+	public whenDrained(callback: () => void): void {
+		if (this.drainedCallback) {
+			return
+		}
+
+		this.drainedCallback = callback
+		this.scheduleCheck()
+	}
+
+	private scheduleCheck(): void {
+		setImmediate(() => {
+			if (this.dispatchedSinceLastCheck) {
+				// The dispatch of any further queued message has already been scheduled ahead of the next check.
+				this.dispatchedSinceLastCheck = false
+				this.scheduleCheck()
+			} else {
+				this.drainedCallback?.()
+			}
+		})
+	}
 }
 
 export function isReadWriteStream(object: any): object is NodeJS.ReadWriteStream {

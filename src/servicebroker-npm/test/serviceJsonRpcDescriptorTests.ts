@@ -17,7 +17,7 @@ import {
 import { Calculator } from './testAssets/calculatorService'
 import { IAppleTreeService, ApplePickedEventArgs, ICalculatorService, ICallMeBackClient, ICallMeBackService, IWaitToBeCanceled } from './testAssets/interfaces'
 import { TestRemoteServiceBroker } from './testAssets/testRemoteServiceBroker'
-import { appleTreeDescriptor, calcDescriptorUtf8Http, callBackDescriptor, cancellationWaiter } from './testAssets/testUtilities'
+import { appleTreeDescriptor, calcDescriptorUtf8BE32, calcDescriptorUtf8Http, callBackDescriptor, cancellationWaiter } from './testAssets/testUtilities'
 import { CallMeBackService } from './testAssets/callMeBackService'
 import { CallMeBackClient } from './testAssets/callMeBackClient'
 import { WaitToBeCanceledService } from './testAssets/waitToBeCanceledService'
@@ -146,32 +146,26 @@ describe('ServiceJsonRpcDescriptor', function () {
 
 	it.each(['remote stream ends', 'client proxy is disposed'])('disposes local RPC targets when %s', async reason => {
 		const pipes = FullDuplexStream.CreatePair()
-		const initialEndListenerCount = pipes.first.listenerCount('end')
 		const serverConnection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
 		const disposeTarget = jest.fn()
-		const disposeConnection = jest.fn()
 		serverConnection.addLocalRpcTarget({ dispose: disposeTarget })
-		serverConnection.messageConnection.onDispose(disposeConnection)
+		const connectionDisposed = new Promise<void>(resolve => serverConnection.messageConnection.onDispose(() => resolve()))
 		serverConnection.startListening()
 		const clientConnection = calcDescriptorUtf8Http.constructRpcConnection(pipes.second)
 		const proxy = clientConnection.constructRpcClient<ICalculatorService>()
 		clientConnection.startListening()
 
 		try {
-			const remoteEnded = once(pipes.first, 'end')
 			if (reason === 'remote stream ends') {
 				pipes.second.end()
 			} else {
 				proxy.dispose()
 			}
 
-			await remoteEnded
-			await new Promise<void>(resolve => setImmediate(resolve))
+			await connectionDisposed
 
 			expect(disposeTarget).toHaveBeenCalledTimes(1)
-			expect(disposeConnection).toHaveBeenCalledTimes(1)
 			expect(pipes.first.writableEnded).toBe(true)
-			expect(pipes.first.listenerCount('end')).toBe(initialEndListenerCount)
 		} finally {
 			serverConnection.dispose()
 			clientConnection.dispose()
@@ -180,17 +174,53 @@ describe('ServiceJsonRpcDescriptor', function () {
 		}
 	})
 
-	it('removes stream lifetime listeners when disposed before EOF', () => {
+	it.each([
+		['HTTP-like headers', 1, calcDescriptorUtf8Http],
+		['HTTP-like headers', 3, calcDescriptorUtf8Http],
+		['big-endian length headers', 1, calcDescriptorUtf8BE32],
+		['big-endian length headers', 3, calcDescriptorUtf8BE32],
+	] as const)('with %s, resolves %i responses received immediately before the remote stream ends', async (_, count, descriptor) => {
+		const frame = (body: string) => {
+			const payload = Buffer.from(body)
+			if (descriptor.messageDelimiter === MessageDelimiters.HttpLikeHeaders) {
+				return Buffer.concat([Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`), payload])
+			}
+
+			const header = Buffer.alloc(4)
+			header.writeInt32BE(payload.length)
+			return Buffer.concat([header, payload])
+		}
 		const pipes = FullDuplexStream.CreatePair()
-		const initialEndListenerCount = pipes.first.listenerCount('end')
+		const clientConnection = descriptor.constructRpcConnection(pipes.second)
+		clientConnection.startListening()
+
+		try {
+			const requests = Array.from({ length: count }, (_, i) => clientConnection.messageConnection.sendRequest('getValue', i))
+			await once(pipes.first, 'data')
+			for (let id = 0; id < count; id++) {
+				pipes.first.write(frame(JSON.stringify({ jsonrpc: '2.0', id, result: id * 10 })))
+			}
+
+			pipes.first.end()
+
+			const results = await Promise.allSettled(requests)
+			expect(results).toEqual(Array.from({ length: count }, (_, i) => ({ status: 'fulfilled', value: i * 10 })))
+		} finally {
+			clientConnection.dispose()
+			pipes.first.destroy()
+			pipes.second.destroy()
+		}
+	})
+
+	it('removes the stream lifetime listener when disposed before EOF', () => {
+		const pipes = FullDuplexStream.CreatePair()
+		const initialCloseListeners = pipes.first.listeners('close')
 		const connection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
-		const lifetimeListener = pipes.first.listeners('end')[initialEndListenerCount]
-		expect(pipes.first.listeners('close')).toContain(lifetimeListener)
+		const addedCloseListeners = pipes.first.listeners('close').filter(l => !initialCloseListeners.includes(l))
 
 		connection.dispose()
 
-		expect(pipes.first.listenerCount('end')).toBe(initialEndListenerCount)
-		expect(pipes.first.listeners('close')).not.toContain(lifetimeListener)
+		expect(pipes.first.listeners('close')).toEqual(initialCloseListeners.concat(addedCloseListeners.slice(0, -1)))
 		pipes.first.destroy()
 		pipes.second.destroy()
 	})
