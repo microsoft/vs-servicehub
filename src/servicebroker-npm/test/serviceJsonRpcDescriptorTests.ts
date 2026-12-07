@@ -1,5 +1,6 @@
 import assert from 'assert'
 import CancellationToken from 'cancellationtoken'
+import { once } from 'events'
 import { FullDuplexStream } from 'nerdbank-streams'
 import {
 	IDisposable,
@@ -141,6 +142,57 @@ describe('ServiceJsonRpcDescriptor', function () {
 		connection.dispose()
 		const readFromPipe = pipes.first.read()
 		assert(!readFromPipe, 'Should not read anything from pipe once service is disposed')
+	})
+
+	it.each(['remote stream ends', 'client proxy is disposed'])('disposes local RPC targets when %s', async reason => {
+		const pipes = FullDuplexStream.CreatePair()
+		const initialEndListenerCount = pipes.first.listenerCount('end')
+		const serverConnection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
+		const disposeTarget = jest.fn()
+		const disposeConnection = jest.fn()
+		serverConnection.addLocalRpcTarget({ dispose: disposeTarget })
+		serverConnection.messageConnection.onDispose(disposeConnection)
+		serverConnection.startListening()
+		const clientConnection = calcDescriptorUtf8Http.constructRpcConnection(pipes.second)
+		const proxy = clientConnection.constructRpcClient<ICalculatorService>()
+		clientConnection.startListening()
+
+		try {
+			const remoteEnded = once(pipes.first, 'end')
+			if (reason === 'remote stream ends') {
+				pipes.second.end()
+			} else {
+				proxy.dispose()
+			}
+
+			await remoteEnded
+			await new Promise<void>(resolve => setImmediate(resolve))
+
+			expect(disposeTarget).toHaveBeenCalledTimes(1)
+			expect(disposeConnection).toHaveBeenCalledTimes(1)
+			expect(pipes.first.writableEnded).toBe(true)
+			expect(pipes.first.listenerCount('end')).toBe(initialEndListenerCount)
+		} finally {
+			serverConnection.dispose()
+			clientConnection.dispose()
+			pipes.first.destroy()
+			pipes.second.destroy()
+		}
+	})
+
+	it('removes stream lifetime listeners when disposed before EOF', () => {
+		const pipes = FullDuplexStream.CreatePair()
+		const initialEndListenerCount = pipes.first.listenerCount('end')
+		const connection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
+		const lifetimeListener = pipes.first.listeners('end')[initialEndListenerCount]
+		expect(pipes.first.listeners('close')).toContain(lifetimeListener)
+
+		connection.dispose()
+
+		expect(pipes.first.listenerCount('end')).toBe(initialEndListenerCount)
+		expect(pipes.first.listeners('close')).not.toContain(lifetimeListener)
+		pipes.first.destroy()
+		pipes.second.destroy()
 	})
 
 	it('Should have logical equality', function () {

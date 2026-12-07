@@ -5,6 +5,8 @@ import { registerReleaseMarshaledObjectCallback } from './jsonRpc/MarshalableObj
 
 /**
  * Constructs a message connection to a given pipe
+ * @remarks The connection is disposed when the readable side ends or the transport closes.
+ * Disposing the connection also ends the writable side.
  * @param pipe The channel or duplex to use for communicating
  */
 export function constructMessageConnection(
@@ -16,10 +18,15 @@ export function constructMessageConnection(
 	let rpc: MessageConnection
 	if (isReadWriteStream(pipe)) {
 		rpc = connectionFactory(pipe)
-		pipe.on('close', () => {
-			rpc?.dispose()
+		const disposeRpc = () => rpc.dispose()
+		// A half-open duplex can end its readable side without ever emitting 'close'.
+		pipe.once('end', disposeRpc)
+		pipe.once('close', disposeRpc)
+		rpc.onDispose(() => {
+			pipe.off('end', disposeRpc)
+			pipe.off('close', disposeRpc)
+			pipe.end()
 		})
-		rpc.onDispose(() => pipe.end())
 		rpc.onClose(() => pipe.end())
 	} else {
 		rpc = connectionFactory(pipe.stream)
