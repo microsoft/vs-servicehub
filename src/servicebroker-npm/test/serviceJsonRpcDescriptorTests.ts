@@ -1,6 +1,7 @@
 import assert from 'assert'
 import CancellationToken from 'cancellationtoken'
 import { once } from 'events'
+import { Duplex } from 'stream'
 import { FullDuplexStream, MultiplexingStream } from 'nerdbank-streams'
 import {
 	IDisposable,
@@ -259,11 +260,12 @@ describe('ServiceJsonRpcDescriptor', function () {
 	it.each([
 		['before listening', false],
 		['after listening', true],
-	])('removes its stream listeners when disposed %s', (_, listen) => {
+	])('removes its stream listeners when disposed %s', async (_, listen) => {
 		const pipes = FullDuplexStream.CreatePair()
-		const events = ['close', 'data', 'end', 'error', 'drain']
+		const events = ['data', 'end', 'drain']
 		const listenerCounts = () => events.map(event => pipes.first.listenerCount(event))
 		const initialListenerCounts = listenerCounts()
+		const initialErrorListenerCount = pipes.first.listenerCount('error')
 		const connection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
 		if (listen) {
 			connection.startListening()
@@ -272,8 +274,57 @@ describe('ServiceJsonRpcDescriptor', function () {
 		connection.dispose()
 
 		expect(listenerCounts()).toEqual(initialListenerCounts)
+
+		// Errors are handled until the stream closes, after which no listeners remain.
+		const closed = once(pipes.first, 'close')
 		pipes.first.destroy()
 		pipes.second.destroy()
+		await closed
+		expect(listenerCounts()).toEqual(initialListenerCounts)
+		expect(pipes.first.listenerCount('error')).toBe(initialErrorListenerCount)
+	})
+
+	it.each([
+		['a write in progress fails', true],
+		['ending the stream fails', false],
+	])('handles stream errors after disposal when %s', async (_, failWrite) => {
+		let writeStarted!: () => void
+		const writing = new Promise<void>(resolve => (writeStarted = resolve))
+		const stream = new Duplex({
+			read() {},
+			write(_chunk, _encoding, callback) {
+				writeStarted()
+				setTimeout(() => callback(failWrite ? new Error('write failed') : undefined), 5)
+			},
+			final(callback) {
+				setTimeout(() => callback(new Error('end failed')), 5)
+			},
+		})
+		const unhandledErrors: unknown[] = []
+		const emit = stream.emit.bind(stream)
+		stream.emit = (event: string | symbol, ...args: any[]) => {
+			if (event === 'error' && stream.listenerCount('error') === 0) {
+				unhandledErrors.push(args[0])
+				return true
+			}
+
+			return emit(event, ...args)
+		}
+		const connection = calcDescriptorUtf8Http.constructRpcConnection(stream)
+		connection.startListening()
+
+		try {
+			connection.messageConnection.sendRequest('getValue').catch(() => {})
+			await writing
+			// events.once would add an error listener of its own, so observe close directly.
+			const closed = new Promise(resolve => stream.once('close', resolve))
+			connection.dispose()
+			await closed
+
+			expect(unhandledErrors).toEqual([])
+		} finally {
+			stream.destroy()
+		}
 	})
 
 	it('does not write to the stream after disposal ends it', async () => {

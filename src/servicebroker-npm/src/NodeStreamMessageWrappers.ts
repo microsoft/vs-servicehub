@@ -60,11 +60,20 @@ export class NodeStreamMessageWriter extends WriteableStreamMessageWriter {
 /** Tracks the listeners a stream wrapper adds to its stream so they can all be removed. */
 abstract class StreamListenerTracker {
 	private readonly subscriptions = new Set<Disposable>()
+	private readonly streams = new Set<NodeJS.EventEmitter>()
 
-	/** Removes every listener still attached to the stream. */
+	/**
+	 * Removes every listener still attached to the stream.
+	 * @remarks Writes already in progress, or the shutdown that follows ending the stream, can still fail after disposal.
+	 * The stream keeps an error handler until it closes so that such failures don't become unhandled error events.
+	 */
 	public dispose(): void {
 		for (const subscription of [...this.subscriptions]) {
 			subscription.dispose()
+		}
+
+		for (const stream of this.streams) {
+			ignoreErrorsUntilClosed(stream)
 		}
 	}
 
@@ -75,6 +84,7 @@ abstract class StreamListenerTracker {
 	 * @param listener The listener to add.
 	 */
 	protected listen(stream: NodeJS.EventEmitter, events: string[], listener: (...args: any[]) => void): Disposable {
+		this.streams.add(stream)
 		for (const event of events) {
 			stream.on(event, listener)
 		}
@@ -88,6 +98,27 @@ abstract class StreamListenerTracker {
 		this.subscriptions.add(subscription)
 		return subscription
 	}
+}
+
+const streamsIgnoringErrors = new WeakSet<NodeJS.EventEmitter>()
+
+/**
+ * Handles error events on a stream until it closes.
+ * @param stream The stream whose errors should be ignored.
+ */
+function ignoreErrorsUntilClosed(stream: NodeJS.EventEmitter): void {
+	// A destroyed stream may still emit an error before it closes, so only a closed stream needs no handler.
+	if ((stream as Partial<Pick<Writable, 'closed'>>).closed || streamsIgnoringErrors.has(stream)) {
+		return
+	}
+
+	streamsIgnoringErrors.add(stream)
+	const ignoreError = () => {}
+	stream.on('error', ignoreError)
+	stream.once('close', () => {
+		streamsIgnoringErrors.delete(stream)
+		stream.off('error', ignoreError)
+	})
 }
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/ril.ts#L48-L72
