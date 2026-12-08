@@ -1,7 +1,7 @@
 import assert from 'assert'
 import CancellationToken from 'cancellationtoken'
 import { once } from 'events'
-import { FullDuplexStream } from 'nerdbank-streams'
+import { FullDuplexStream, MultiplexingStream } from 'nerdbank-streams'
 import {
 	IDisposable,
 	IRemoteServiceBroker,
@@ -212,15 +212,66 @@ describe('ServiceJsonRpcDescriptor', function () {
 		}
 	})
 
-	it('removes the stream lifetime listener when disposed before EOF', () => {
+	it.each([
+		['the remote channel ends', 'channel'],
+		['the transport closes as soon as the remote stream ends', 'auto-closing duplex'],
+	] as const)('resolves a response received immediately before %s', async (_, transport) => {
+		const response = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 0, result: 42 }))
+		const frame = Buffer.concat([Buffer.from(`Content-Length: ${response.length}\r\n\r\n`), response])
 		const pipes = FullDuplexStream.CreatePair()
-		const initialCloseListeners = pipes.first.listeners('close')
+		const disposables: { dispose(): void }[] = []
+		let remote: NodeJS.ReadWriteStream
+		let closeRemote: () => void
+		let local: Parameters<typeof calcDescriptorUtf8Http.constructRpcConnection>[0]
+		if (transport === 'channel') {
+			const [localMx, remoteMx] = await Promise.all([MultiplexingStream.CreateAsync(pipes.second), MultiplexingStream.CreateAsync(pipes.first)])
+			disposables.push(localMx, remoteMx)
+			const [localChannel, remoteChannel] = await Promise.all([localMx.offerChannelAsync('rpc'), remoteMx.acceptChannelAsync('rpc')])
+			local = localChannel
+			remote = remoteChannel.stream
+			closeRemote = () => remoteChannel.stream.end()
+		} else {
+			local = pipes.second
+			remote = pipes.first
+			// Emulate a duplex that does not allow half-open connections, closing as soon as its readable side ends.
+			pipes.second.once('end', () => pipes.second.destroy())
+			closeRemote = () => pipes.first.end()
+		}
+
+		const clientConnection = calcDescriptorUtf8Http.constructRpcConnection(local)
+		clientConnection.startListening()
+
+		try {
+			const request = clientConnection.messageConnection.sendRequest('getValue')
+			await once(remote, 'data')
+			remote.write(frame)
+			closeRemote()
+
+			await expect(request).resolves.toBe(42)
+		} finally {
+			clientConnection.dispose()
+			disposables.forEach(d => d.dispose())
+			pipes.first.destroy()
+			pipes.second.destroy()
+		}
+	})
+
+	it.each([
+		['before listening', false],
+		['after listening', true],
+	])('removes its stream listeners when disposed %s', (_, listen) => {
+		const pipes = FullDuplexStream.CreatePair()
+		const events = ['close', 'data', 'end', 'error', 'drain']
+		const listenerCounts = () => events.map(event => pipes.first.listenerCount(event))
+		const initialListenerCounts = listenerCounts()
 		const connection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
-		const addedCloseListeners = pipes.first.listeners('close').filter(l => !initialCloseListeners.includes(l))
+		if (listen) {
+			connection.startListening()
+		}
 
 		connection.dispose()
 
-		expect(pipes.first.listeners('close')).toEqual(initialCloseListeners.concat(addedCloseListeners.slice(0, -1)))
+		expect(listenerCounts()).toEqual(initialListenerCounts)
 		pipes.first.destroy()
 		pipes.second.destroy()
 	})

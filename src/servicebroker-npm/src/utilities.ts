@@ -1,43 +1,70 @@
 import { Channel } from 'nerdbank-streams'
-import { ConnectionOptions, Message, MessageConnection, MessageStrategy } from 'vscode-jsonrpc'
+import { ConnectionOptions, Message, MessageConnection, MessageReader, MessageStrategy } from 'vscode-jsonrpc'
 import assert from 'assert'
 import { registerReleaseMarshaledObjectCallback } from './jsonRpc/MarshalableObject'
 
 /**
+ * Creates a message connection over a stream, applying the given connection options.
+ * @returns The message connection and the message reader it reads from.
+ */
+export type MessageConnectionFactory = (
+	stream: NodeJS.ReadableStream & NodeJS.WritableStream,
+	options?: ConnectionOptions
+) => { connection: MessageConnection; reader: MessageReader }
+
+/**
  * Constructs a message connection to a given pipe
- * @remarks For a duplex stream, the connection is disposed when its message reader closes (at the end of the readable side)
- * or when the transport closes, after any messages already received have been dispatched.
- * Disposing the connection also ends the writable side.
+ * @remarks The connection is disposed after its message reader closes (at the end of the readable side, or when a duplex closes)
+ * and any messages already received have been dispatched.
+ * If the connection is not listening when a duplex closes, it is disposed without waiting for its reader.
+ * A channel's connection is also disposed as soon as the channel completes, since a completed channel delivers no further content.
+ * Disposing the connection also ends the writable side of a duplex, or disposes a channel.
  * @param pipe The channel or duplex to use for communicating
  * @param connectionFactory Creates the message connection over a stream, applying the given connection options.
  */
-export function constructMessageConnection(
-	pipe: Channel | NodeJS.ReadWriteStream,
-	connectionFactory: (stream: NodeJS.ReadableStream & NodeJS.WritableStream, options?: ConnectionOptions) => MessageConnection
-): MessageConnection {
+export function constructMessageConnection(pipe: Channel | NodeJS.ReadWriteStream, connectionFactory: MessageConnectionFactory): MessageConnection {
 	assert(pipe)
 
-	let rpc: MessageConnection
-	if (isReadWriteStream(pipe)) {
-		const dispatchTracker = new MessageDispatchTracker()
-		rpc = connectionFactory(pipe, { messageStrategy: dispatchTracker })
-		const disposeWhenDrained = () => dispatchTracker.whenDrained(() => rpc.dispose())
-		pipe.once('close', disposeWhenDrained)
-		rpc.onClose(() => {
+	const isDuplex = isReadWriteStream(pipe)
+	const dispatchTracker = new MessageDispatchTracker()
+	const { connection: rpc, reader } = connectionFactory(isDuplex ? pipe : pipe.stream, { messageStrategy: dispatchTracker })
+	const disposeWhenDrained = () => dispatchTracker.whenDrained(() => rpc.dispose())
+
+	// The reader closes only after delivering every message it read, so dispose from its close rather than from
+	// transport or writer closure, either of which can precede the delivery of the final messages.
+	let listening = false
+	let readerClosed = false
+	const listen = rpc.listen.bind(rpc)
+	rpc.listen = () => {
+		listen()
+		listening = true
+	}
+	reader.onClose(() => {
+		readerClosed = true
+		if (isDuplex) {
 			pipe.end()
-			disposeWhenDrained()
-		})
+		}
+
+		disposeWhenDrained()
+	})
+	if (isDuplex) {
+		const onTransportClosed = () => {
+			// A listening reader closes once the duplex closes, after delivering the messages it has read.
+			if (!listening || readerClosed) {
+				disposeWhenDrained()
+			}
+		}
+
+		pipe.once('close', onTransportClosed)
+		rpc.onClose(() => pipe.end())
 		rpc.onDispose(() => {
-			pipe.off('close', disposeWhenDrained)
+			pipe.off('close', onTransportClosed)
 			pipe.end()
 		})
 	} else {
-		rpc = connectionFactory(pipe.stream)
-		pipe.completion.then(() => {
-			rpc?.dispose()
-		})
+		const dispose = () => rpc.dispose()
+		pipe.completion.then(dispose, dispose)
 		rpc.onDispose(() => pipe.dispose())
-		rpc.onClose(() => pipe.dispose())
 	}
 
 	registerReleaseMarshaledObjectCallback(rpc)

@@ -1,9 +1,9 @@
 import { Channel } from 'nerdbank-streams'
-import { ConnectionOptions, MessageConnection, createMessageConnection, Message, ParameterStructures } from 'vscode-jsonrpc/node'
+import { MessageConnection, createMessageConnection, Message, MessageReader, ParameterStructures } from 'vscode-jsonrpc/node'
 import { Formatters, MessageDelimiters } from './constants'
 import { ServiceMoniker } from './ServiceMoniker'
 import { RpcConnection, RpcEventServer, ServiceRpcDescriptor } from './ServiceRpcDescriptor'
-import { clone, constructMessageConnection, isChannel } from './utilities'
+import { clone, constructMessageConnection, isChannel, MessageConnectionFactory } from './utilities'
 import { IDisposable } from './IDisposable'
 import { BE32MessageReader, BE32MessageWriter } from './BigEndianInt32LengthHeaderMessageHandler'
 import * as msgpack from 'msgpack-lite'
@@ -69,7 +69,7 @@ export class ServiceJsonRpcDescriptor extends ServiceRpcDescriptor {
 	 * The options to use when creating a new MultiplexingStream as a prerequisite to establishing an RPC connection.
 	 */
 	private readonly multiplexingStreamOptions?: Readonly<MultiplexingStreamOptions>
-	private readonly connectionFactory: (stream: NodeJS.ReadableStream & NodeJS.WritableStream, options?: ConnectionOptions) => MessageConnection
+	private readonly connectionFactory: MessageConnectionFactory
 
 	/**
 	 * Initializes a new instance of the [ServiceJsonRpcDescriptor](#ServiceJsonRpcDescriptor) class
@@ -146,10 +146,12 @@ export class ServiceJsonRpcDescriptor extends ServiceRpcDescriptor {
 			}
 
 			this.connectionFactory = (rw, options) =>
-				createMessageConnection(new NodeStreamMessageReader(rw), new NodeStreamMessageWriter(rw), undefined, options)
+				withReader(new NodeStreamMessageReader(rw), reader => createMessageConnection(reader, new NodeStreamMessageWriter(rw), undefined, options))
 		} else if (messageDelimiter === MessageDelimiters.BigEndianInt32LengthHeader) {
 			this.connectionFactory = (rw, options) =>
-				createMessageConnection(new BE32MessageReader(rw, contentTypeDecoder), new BE32MessageWriter(rw, contentTypeEncoder), undefined, options)
+				withReader(new BE32MessageReader(rw, contentTypeDecoder), reader =>
+					createMessageConnection(reader, new BE32MessageWriter(rw, contentTypeEncoder), undefined, options)
+				)
 		} else {
 			throw new Error(`Unsupported message delimiter: ${messageDelimiter}.`)
 		}
@@ -337,4 +339,13 @@ export class JsonRpcConnection extends RpcConnection {
 export interface IProxyTarget {
 	messageConnection: MessageConnection
 	eventEmitter: EventEmitter
+}
+
+/**
+ * Creates a message connection over the given reader, returning both for lifetime management.
+ * @param reader The message reader the connection reads from.
+ * @param createConnection Creates the message connection over the reader.
+ */
+function withReader(reader: MessageReader, createConnection: (reader: MessageReader) => MessageConnection): ReturnType<MessageConnectionFactory> {
+	return { connection: createConnection(reader), reader }
 }

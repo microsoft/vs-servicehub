@@ -2,8 +2,21 @@ import { Disposable, MessageReaderOptions, MessageWriterOptions, RAL, ReadableSt
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/main.ts#L157-L161
 export class NodeStreamMessageReader extends ReadableStreamMessageReader {
+	private readonly wrapper: ReadableStreamWrapper
+
 	public constructor(readable: NodeJS.ReadableStream, encoding?: RAL.MessageBufferEncoding | MessageReaderOptions) {
-		super(new ReadableStreamWrapper(readable), encoding)
+		const wrapper = new ReadableStreamWrapper(readable)
+		super(wrapper, encoding)
+		this.wrapper = wrapper
+	}
+
+	/**
+	 * Disposes the reader and removes the listeners it added to the stream.
+	 * @remarks The base reader discards its stream subscriptions, so they are released here.
+	 */
+	public dispose(): void {
+		super.dispose()
+		this.wrapper.dispose()
 	}
 
 	/**
@@ -25,14 +38,62 @@ export class NodeStreamMessageReader extends ReadableStreamMessageReader {
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/main.ts#L163-L167
 export class NodeStreamMessageWriter extends WriteableStreamMessageWriter {
+	private readonly wrapper: WritableStreamWrapper
+
 	public constructor(writable: NodeJS.WritableStream, options?: RAL.MessageBufferEncoding | MessageWriterOptions) {
-		super(new WritableStreamWrapper(writable), options)
+		const wrapper = new WritableStreamWrapper(writable)
+		super(wrapper, options)
+		this.wrapper = wrapper
+	}
+
+	/**
+	 * Disposes the writer and removes the listeners it added to the stream.
+	 * @remarks The base writer discards its stream subscriptions, so they are released here.
+	 */
+	public dispose(): void {
+		super.dispose()
+		this.wrapper.dispose()
+	}
+}
+
+/** Tracks the listeners a stream wrapper adds to its stream so they can all be removed. */
+abstract class StreamListenerTracker {
+	private readonly subscriptions = new Set<Disposable>()
+
+	/** Removes every listener still attached to the stream. */
+	public dispose(): void {
+		for (const subscription of [...this.subscriptions]) {
+			subscription.dispose()
+		}
+	}
+
+	/**
+	 * Adds listeners to the stream, returning a subscription that removes them.
+	 * @param stream The stream to listen to.
+	 * @param events The events to listen for.
+	 * @param listener The listener to add.
+	 */
+	protected listen(stream: NodeJS.EventEmitter, events: string[], listener: (...args: any[]) => void): Disposable {
+		for (const event of events) {
+			stream.on(event, listener)
+		}
+
+		const subscription = Disposable.create(() => {
+			this.subscriptions.delete(subscription)
+			for (const event of events) {
+				stream.off(event, listener)
+			}
+		})
+		this.subscriptions.add(subscription)
+		return subscription
 	}
 }
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/ril.ts#L48-L72
-class ReadableStreamWrapper implements RAL.ReadableStream {
-	constructor(private stream: NodeJS.ReadableStream) {}
+class ReadableStreamWrapper extends StreamListenerTracker implements RAL.ReadableStream {
+	constructor(private stream: NodeJS.ReadableStream) {
+		super()
+	}
 
 	public onClose(listener: () => void): Disposable {
 		// A half-open duplex can end its readable side without emitting 'close' until the local side also ends,
@@ -44,47 +105,38 @@ class ReadableStreamWrapper implements RAL.ReadableStream {
 				listener()
 			}
 		}
-		this.stream.on('end', onceListener)
-		this.stream.on('close', onceListener)
-		return Disposable.create(() => {
-			this.stream.off('end', onceListener)
-			this.stream.off('close', onceListener)
-		})
+		return this.listen(this.stream, ['end', 'close'], onceListener)
 	}
 
 	public onError(listener: (error: any) => void): Disposable {
-		this.stream.on('error', listener)
-		return Disposable.create(() => this.stream.off('error', listener))
+		return this.listen(this.stream, ['error'], listener)
 	}
 
 	public onEnd(listener: () => void): Disposable {
-		this.stream.on('end', listener)
-		return Disposable.create(() => this.stream.off('end', listener))
+		return this.listen(this.stream, ['end'], listener)
 	}
 
 	public onData(listener: (data: Uint8Array) => void): Disposable {
-		this.stream.on('data', listener)
-		return Disposable.create(() => this.stream.off('data', listener))
+		return this.listen(this.stream, ['data'], listener)
 	}
 }
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/ril.ts#L74-L114
-class WritableStreamWrapper implements RAL.WritableStream {
-	constructor(private stream: NodeJS.WritableStream) {}
+class WritableStreamWrapper extends StreamListenerTracker implements RAL.WritableStream {
+	constructor(private stream: NodeJS.WritableStream) {
+		super()
+	}
 
 	public onClose(listener: () => void): Disposable {
-		this.stream.on('close', listener)
-		return Disposable.create(() => this.stream.off('close', listener))
+		return this.listen(this.stream, ['close'], listener)
 	}
 
 	public onError(listener: (error: any) => void): Disposable {
-		this.stream.on('error', listener)
-		return Disposable.create(() => this.stream.off('error', listener))
+		return this.listen(this.stream, ['error'], listener)
 	}
 
 	public onEnd(listener: () => void): Disposable {
-		this.stream.on('end', listener)
-		return Disposable.create(() => this.stream.off('end', listener))
+		return this.listen(this.stream, ['end'], listener)
 	}
 
 	public write(data: Uint8Array | string, encoding?: RAL.MessageBufferEncoding): Promise<void> {
