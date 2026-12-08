@@ -1,3 +1,4 @@
+import type { Writable } from 'stream'
 import { Disposable, MessageReaderOptions, MessageWriterOptions, RAL, ReadableStreamMessageReader, WriteableStreamMessageWriter } from 'vscode-jsonrpc'
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/main.ts#L157-L161
@@ -140,6 +141,12 @@ class WritableStreamWrapper extends StreamListenerTracker implements RAL.Writabl
 	}
 
 	public write(data: Uint8Array | string, encoding?: RAL.MessageBufferEncoding): Promise<void> {
+		const { writableEnded, destroyed } = this.stream as Partial<Pick<Writable, 'writableEnded' | 'destroyed'>>
+		if (writableEnded || destroyed) {
+			// Writing would emit an error event, which may have no listener once the writer is disposed.
+			return Promise.reject(new Error('Cannot write to a stream that has ended.'))
+		}
+
 		return new Promise((resolve, reject) => {
 			const callback = (error: Error | undefined | null) => {
 				if (error === undefined || error === null) {

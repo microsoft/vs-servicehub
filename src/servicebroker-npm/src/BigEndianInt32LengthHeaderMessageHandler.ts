@@ -38,6 +38,10 @@ export class BE32MessageReader extends AbstractMessageReader implements MessageR
 				}
 			} catch (error: any) {
 				this.fireError(error)
+				if (!cts.token.isCancelled) {
+					// No further messages can be read, so report closure for the connection's lifetime to end.
+					this.fireClose()
+				}
 			}
 		})()
 		return Disposable.create(() => cts.cancel())

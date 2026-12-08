@@ -276,6 +276,59 @@ describe('ServiceJsonRpcDescriptor', function () {
 		pipes.second.destroy()
 	})
 
+	it('does not write to the stream after disposal ends it', async () => {
+		const pipes = FullDuplexStream.CreatePair()
+		const emittedErrors: unknown[] = []
+		const emit = pipes.first.emit.bind(pipes.first)
+		pipes.first.emit = (event: string | symbol, ...args: any[]) => {
+			if (event === 'error') {
+				emittedErrors.push(args[0])
+				return true
+			}
+
+			return emit(event, ...args)
+		}
+		const connection = calcDescriptorUtf8Http.constructRpcConnection(pipes.first)
+		connection.startListening()
+
+		try {
+			const request = connection.messageConnection.sendRequest('getValue')
+			connection.dispose()
+			await expect(request).rejects.toThrow()
+			await new Promise(resolve => setTimeout(resolve, 10))
+
+			expect(emittedErrors).toEqual([])
+		} finally {
+			pipes.first.destroy()
+			pipes.second.destroy()
+		}
+	})
+
+	it('disposes the connection after a malformed big-endian length header', async () => {
+		const pipes = FullDuplexStream.CreatePair()
+		const connection = calcDescriptorUtf8BE32.constructRpcConnection(pipes.second)
+		const disposeTarget = jest.fn()
+		connection.addLocalRpcTarget({ dispose: disposeTarget })
+		const connectionDisposed = new Promise<void>(resolve => connection.messageConnection.onDispose(() => resolve()))
+		connection.startListening()
+
+		try {
+			const request = connection.messageConnection.sendRequest('getValue')
+			await once(pipes.first, 'data')
+			const header = Buffer.alloc(4)
+			header.writeInt32BE(-1)
+			pipes.first.write(header)
+
+			await connectionDisposed
+			await expect(request).rejects.toThrow()
+			expect(disposeTarget).toHaveBeenCalledTimes(1)
+		} finally {
+			connection.dispose()
+			pipes.first.destroy()
+			pipes.second.destroy()
+		}
+	})
+
 	it('Should have logical equality', function () {
 		const info1a = new ServiceJsonRpcDescriptor(calcDescriptorUtf8Http.moniker, Formatters.Utf8, MessageDelimiters.HttpLikeHeaders)
 		const info1b = new ServiceJsonRpcDescriptor(calcDescriptorUtf8Http.moniker, Formatters.Utf8, MessageDelimiters.HttpLikeHeaders)
