@@ -186,19 +186,16 @@ public abstract partial class GlobalBrokeredServiceContainer
 
 		private async ValueTask<object?> InvokeFactoryAsync(IServiceBroker serviceBroker, ServiceMoniker moniker, ServiceActivationOptions options, CancellationToken cancellationToken)
 		{
-			bool allowsGuests = false;
-			if (this.Container.TryLookupServiceRegistration(moniker, out ServiceRegistration? serviceRegistration, out _))
-			{
-				allowsGuests = serviceRegistration.AllowGuestClients;
-			}
+			bool requiresOwner = !this.Container.TryLookupServiceRegistration(moniker, out ServiceRegistration? serviceRegistration, out _)
+				|| serviceRegistration.RequiresOwnerAuthorization;
 
 			IAuthorizationService? authorizationService = null;
 
 			try
 			{
-				if (!allowsGuests)
+				if (requiresOwner)
 				{
-					// To prevent infinite recursion, only try to acquire the Authorization service if allowsGuests is false
+					// The authorization service itself does not require the owner check.
 					authorizationService = await serviceBroker.GetProxyAsync<IAuthorizationService>(FrameworkServices.Authorization, cancellationToken).ConfigureAwait(false);
 					Assumes.Present(authorizationService);
 					if (!await authorizationService.CheckAuthorizationAsync(ClientIsOwnerProtectedOperation, cancellationToken).ConfigureAwait(false))

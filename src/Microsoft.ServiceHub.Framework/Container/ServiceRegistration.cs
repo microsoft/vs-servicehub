@@ -22,12 +22,12 @@ public class ServiceRegistration
 	/// </summary>
 	/// <param name="audience">The audience that may consume this brokered service.</param>
 	/// <param name="profferingPackageId">The ID of the brokered service host that may need to be activated in order to proffer the service factory.</param>
-	/// <param name="allowGuestClients">A value indicating whether remote guests should be allowed to access this service.</param>
+	/// <param name="allowGuestClients">Whether activation can proceed without checking that the client is the owner.</param>
 	public ServiceRegistration(ServiceAudience audience, object? profferingPackageId, bool allowGuestClients)
 	{
 		this.Audience = audience;
 		this.ProfferingPackageId = profferingPackageId;
-		this.AllowGuestClients = allowGuestClients;
+		this.RequiresOwnerAuthorization = !allowGuestClients;
 	}
 
 	/// <summary>
@@ -36,9 +36,10 @@ public class ServiceRegistration
 	public ServiceAudience Audience { get; }
 
 	/// <summary>
-	/// Gets a value indicating whether this service is exposed to non-Owner clients.
+	/// Gets a value indicating whether activation can proceed without an owner check.
 	/// </summary>
-	public bool AllowGuestClients { get; }
+	[Obsolete("Cross-machine guest audiences are no longer supported.")]
+	public bool AllowGuestClients => !this.RequiresOwnerAuthorization;
 
 	/// <summary>
 	/// Gets the ID of the package to load so that this service will actually be proffered.
@@ -54,9 +55,10 @@ public class ServiceRegistration
 	public bool IsExposedLocally => (this.Audience & ServiceAudience.Local) != ServiceAudience.None;
 
 	/// <summary>
-	/// Gets a value indicating whether this service is exposed to remote clients relative to itself.
+	/// Gets a value indicating whether this service is exposed across machines. Always returns <see langword="false"/>.
 	/// </summary>
-	public bool IsExposedRemotely => (this.Audience & (ServiceAudience.LiveShareGuest | ServiceAudience.RemoteExclusiveClient | ServiceAudience.RemoteExclusiveServer)) != ServiceAudience.None;
+	[Obsolete("Cross-machine audiences are no longer supported.")]
+	public bool IsExposedRemotely => false;
 
 	/// <summary>
 	/// Gets a collection of the <see cref="Type.AssemblyQualifiedName">assembly-qualified names</see> for additional service interfaces
@@ -65,15 +67,20 @@ public class ServiceRegistration
 	public ImmutableArray<string> AdditionalServiceInterfaceTypeNames { get; init; } = ImmutableArray<string>.Empty;
 
 	/// <summary>
+	/// Gets a value indicating whether activation requires the caller to be the owner.
+	/// </summary>
+	internal bool RequiresOwnerAuthorization { get; }
+
+	/// <summary>
 	/// Gets the string to use in a <see cref="DebuggerDisplayAttribute"/>.
 	/// </summary>
 	[DebuggerBrowsable(DebuggerBrowsableState.Never)]
-	protected string DebuggerDisplay => $"{this.Audience} ({this.ProfferingPackageId}) [{(this.AllowGuestClients ? "AllowGuestClients" : string.Empty)}]";
+	protected string DebuggerDisplay => $"{this.Audience} ({this.ProfferingPackageId}) [{(this.RequiresOwnerAuthorization ? string.Empty : "AllowGuestClients")}]";
 
 	/// <inheritdoc />
 	public override string ToString()
 	{
-		return $"{nameof(ServiceAudience)}: {this.Audience}, {nameof(this.AllowGuestClients)}: {this.AllowGuestClients}, {nameof(this.ProfferingPackageId)}: {this.ProfferingPackageId}";
+		return $"{nameof(ServiceAudience)}: {this.Audience}, AllowGuestClients: {!this.RequiresOwnerAuthorization}, {nameof(this.ProfferingPackageId)}: {this.ProfferingPackageId}";
 	}
 
 	/// <inheritdoc />
@@ -81,20 +88,29 @@ public class ServiceRegistration
 	{
 		return obj is ServiceRegistration other
 			&& this.Audience == other.Audience
-			&& this.AllowGuestClients == other.AllowGuestClients
+			&& this.RequiresOwnerAuthorization == other.RequiresOwnerAuthorization
 			&& Equals(this.ProfferingPackageId, other.ProfferingPackageId)
 			&& this.AdditionalServiceInterfaceTypeNames.SequenceEqual(other.AdditionalServiceInterfaceTypeNames);
 	}
 
 	/// <inheritdoc/>
-	public override int GetHashCode() => HashCode.Combine(this.Audience, this.AllowGuestClients, this.ProfferingPackageId);
+	public override int GetHashCode() => HashCode.Combine(this.Audience, !this.RequiresOwnerAuthorization, this.ProfferingPackageId);
+
+	/// <summary>
+	/// Checks whether an audience filter contains only supported flags.
+	/// </summary>
+	/// <param name="audience">The audience filter.</param>
+	/// <returns>Whether the audience filter is supported.</returns>
+	internal static bool IsSupportedAudience(ServiceAudience audience) =>
+		(audience & ~(ServiceAudience.Local | ServiceAudience.PublicSdk)) == ServiceAudience.None;
 
 	/// <summary>
 	/// Gets a value indicating whether this service is approved for consuming by a given audience.
 	/// </summary>
 	/// <param name="consumingAudience">The candidate audience that would like to get this service.</param>
 	/// <returns>A value indicating whether the service permits access by the given audience.</returns>
-	internal bool IsExposedTo(ServiceAudience consumingAudience) => (consumingAudience & this.Audience) == consumingAudience;
+	internal bool IsExposedTo(ServiceAudience consumingAudience) =>
+		IsSupportedAudience(consumingAudience) && (consumingAudience & this.Audience) == consumingAudience;
 
 	/// <summary>
 	/// Gets the resolved types for the <see cref="AdditionalServiceInterfaceTypeNames"/>.

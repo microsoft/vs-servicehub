@@ -10,9 +10,6 @@ import {
 	IServiceBroker,
 	ServiceRpcDescriptor,
 	ClientCredentialsPolicy,
-	IAuthorizationService,
-	AuthorizationServiceEvents,
-	ProtectedOperation,
 } from '../src'
 import { Calculator } from './testAssets/calculatorService'
 import { EmptyRemoteServiceBroker } from './testAssets/emptyRemoteServiceBroker'
@@ -22,9 +19,6 @@ import { nextTick } from 'process'
 import immutable from 'immutable'
 import assert from 'assert'
 import { Descriptors } from './testAssets/Descriptors'
-import { EventEmitter } from 'events'
-import CancellationToken from 'cancellationtoken'
-import StrictEventEmitter from 'strict-event-emitter-types'
 
 describe('GlobalBrokeredServiceContainer', function () {
 	let container: GlobalBrokeredServiceContainer
@@ -57,8 +51,6 @@ describe('GlobalBrokeredServiceContainer', function () {
 			const offerings: { [key: string]: { audience: ServiceAudience; descriptor: ServiceRpcDescriptor } } = {
 				process: { audience: ServiceAudience.process, descriptor: Descriptors.create('process calc') },
 				local: { audience: ServiceAudience.local, descriptor: Descriptors.create('local calc') },
-				guest: { audience: ServiceAudience.liveShareGuest, descriptor: Descriptors.create('live share calc') },
-				everyone: { audience: ServiceAudience.allClientsIncludingGuests, descriptor: Descriptors.create('global calc') },
 			}
 
 			for (const name in offerings) {
@@ -66,10 +58,7 @@ describe('GlobalBrokeredServiceContainer', function () {
 				container.register([
 					{
 						moniker: offering.descriptor.moniker,
-						registration: new ServiceRegistration(
-							offering.audience,
-							(offering.audience & ServiceAudience.liveShareGuest) === ServiceAudience.liveShareGuest
-						),
+						registration: new ServiceRegistration(offering.audience, false),
 					},
 				])
 				container.profferServiceFactory(offering.descriptor, () => new Calculator())
@@ -80,67 +69,20 @@ describe('GlobalBrokeredServiceContainer', function () {
 				immutable.Map(),
 				ClientCredentialsPolicy.filterOverridesRequest
 			)
-			expect(processBroker.getProxy(offerings.process.descriptor)).resolves.toBeTruthy()
-			expect(processBroker.getProxy(offerings.local.descriptor)).resolves.toBeTruthy()
-			expect(processBroker.getProxy(offerings.everyone.descriptor)).resolves.toBeTruthy()
-			expect(processBroker.getProxy(offerings.guest.descriptor)).resolves.toBeNull()
+			await expect(processBroker.getProxy(offerings.process.descriptor)).resolves.toBeTruthy()
+			await expect(processBroker.getProxy(offerings.local.descriptor)).resolves.toBeTruthy()
 
 			const localBroker = container.getLimitedAccessServiceBroker(ServiceAudience.local, immutable.Map(), ClientCredentialsPolicy.filterOverridesRequest)
-			expect(localBroker.getProxy(offerings.process.descriptor)).resolves.toBeNull()
-			expect(localBroker.getProxy(offerings.local.descriptor)).resolves.toBeTruthy()
-			expect(localBroker.getProxy(offerings.everyone.descriptor)).resolves.toBeTruthy()
-			expect(localBroker.getProxy(offerings.guest.descriptor)).resolves.toBeNull()
-
-			const guestBroker = container.getLimitedAccessServiceBroker(
-				ServiceAudience.liveShareGuest,
-				immutable.Map(),
-				ClientCredentialsPolicy.filterOverridesRequest
-			)
-			expect(guestBroker.getProxy(offerings.process.descriptor)).resolves.toBeNull()
-			expect(guestBroker.getProxy(offerings.local.descriptor)).resolves.toBeNull()
-			expect(guestBroker.getProxy(offerings.everyone.descriptor)).resolves.toBeTruthy()
-			expect(guestBroker.getProxy(offerings.guest.descriptor)).resolves.toBeTruthy()
+			await expect(localBroker.getProxy(offerings.process.descriptor)).resolves.toBeNull()
+			await expect(localBroker.getProxy(offerings.local.descriptor)).resolves.toBeTruthy()
 		})
 
-		it('[CWE-1164] denies non-owner guest clients when guests are not allowed', async function () {
-			let serviceCreated = false
-			registerAuthorizationService(container, false)
-			container.register([
-				{ moniker: Descriptors.calculator.moniker, registration: new ServiceRegistration(ServiceAudience.allClientsIncludingGuests, false) },
-			])
-			container.profferServiceFactory(Descriptors.calculator, () => {
-				serviceCreated = true
-				return new Calculator()
-			})
-
-			const guestBroker = container.getLimitedAccessServiceBroker(
-				ServiceAudience.liveShareGuest,
-				immutable.Map(),
-				ClientCredentialsPolicy.filterOverridesRequest
-			)
-			const calc = await guestBroker.getProxy<ICalculatorService>(Descriptors.calculator)
-
-			expect(calc).toBeNull()
-			expect(serviceCreated).toBe(false)
-		})
-
-		it('[CWE-1164] allows owner guest clients when guests are not allowed', async function () {
-			registerAuthorizationService(container, true)
-			container.register([
-				{ moniker: Descriptors.calculator.moniker, registration: new ServiceRegistration(ServiceAudience.allClientsIncludingGuests, false) },
-			])
-			container.profferServiceFactory(Descriptors.calculator, () => new Calculator())
-
-			const guestBroker = container.getLimitedAccessServiceBroker(
-				ServiceAudience.liveShareGuest,
-				immutable.Map(),
-				ClientCredentialsPolicy.filterOverridesRequest
-			)
-			const calc = await guestBroker.getProxy<ICalculatorService>(Descriptors.calculator)
-
-			expect(calc).toBeTruthy()
-			await expect(calc?.add(3, 2)).resolves.toStrictEqual(5)
-			calc?.dispose()
+		it('rejects retired audience filters, including those combined with local access', function () {
+			for (const audience of [ServiceAudience.liveShareGuest, ServiceAudience.allClientsIncludingGuests]) {
+				expect(() =>
+					container.getLimitedAccessServiceBroker(audience, immutable.Map(), ClientCredentialsPolicy.filterOverridesRequest)
+				).toThrow('is not supported')
+			}
 		})
 	})
 
@@ -513,33 +455,4 @@ function registerCommonServices(container: GlobalBrokeredServiceContainer) {
 			registration: new ServiceRegistration(ServiceAudience.local, false),
 		},
 	])
-}
-
-class TestAuthorizationService
-	extends (EventEmitter as new () => StrictEventEmitter<EventEmitter, AuthorizationServiceEvents>)
-	implements IAuthorizationService
-{
-	public checkCount = 0
-
-	public constructor(private readonly clientIsOwner: boolean) {
-		super()
-	}
-
-	public getCredentials(cancellationToken?: CancellationToken): Promise<{ [key: string]: string }> {
-		return Promise.resolve({})
-	}
-
-	public checkAuthorization(operation: ProtectedOperation, cancellationToken?: CancellationToken): Promise<boolean> {
-		this.checkCount++
-		return Promise.resolve(this.clientIsOwner)
-	}
-
-	public dispose() {}
-}
-
-function registerAuthorizationService(container: GlobalBrokeredServiceContainer, clientIsOwner: boolean) {
-	container.register([
-		{ moniker: FrameworkServices.authorization.moniker, registration: new ServiceRegistration(ServiceAudience.allClientsIncludingGuests, true) },
-	])
-	container.profferServiceFactory(FrameworkServices.authorization, () => new TestAuthorizationService(clientIsOwner))
 }

@@ -49,6 +49,7 @@ public static partial class FrameworkServices
 	/// </summary>
 	/// <remarks>
 	/// This descriptor defines the default protocol used to communicate with an <see cref="IBrokeredServiceManifest"/>.
+	/// The global brokered service container no longer registers this service.
 	/// </remarks>
 	public static readonly ServiceRpcDescriptor RemoteBrokeredServiceManifest = new CamelCaseTransformingDescriptor(
 		new ServiceMoniker("Microsoft.VisualStudio.RemoteBrokeredServiceManifest", new Version(0, 2)),

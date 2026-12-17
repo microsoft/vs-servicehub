@@ -29,8 +29,9 @@ public partial class GlobalBrokeredServiceContainer
 		DenyAll,
 
 		/// <summary>
-		/// All requests will be denied if they would be fulfilled by a remote connection.
+		/// Retained for existing configurations. Cross-machine fulfillment is no longer supported.
 		/// </summary>
+		[Obsolete("Cross-machine fulfillment is no longer supported. This setting has no effect.")]
 		DenyRemote,
 
 		/// <summary>

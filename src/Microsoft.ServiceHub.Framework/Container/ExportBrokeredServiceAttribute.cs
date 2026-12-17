@@ -106,16 +106,8 @@ public class ExportBrokeredServiceAttribute : ExportAttribute
 	/// <remarks>
 	/// <para>Whereas <see cref="Audience"/> is an architectural control, this property defines the security boundary.</para>
 	///
-	/// <para> Transitive Access Example: Service A performs sensitive operations. It is proffered with <see cref="ServiceAudience.RemoteExclusiveClient"/>
-	/// so that it can only be *directly* acquired by owners. However, this is not sufficient to prevent unauthorized access.
-	/// If Service B is proffered with <see cref="ServiceAudience.AllClientsIncludingGuests"/>,
-	/// it can be *directly* acquired by guests. When Service B internally acquires an instance of Service A, this means that guests now have
-	/// *indirect* access to the sensitive operations in Service A. If Service A has not implemented authorization to guard sensitive operations,
-	/// this indirect access violates the security boundary.</para>
-	///
-	/// <para>In order to prevent untrusted parties transitively aquiring a service that should require authorization,
-	/// by default all brokered services are only accessible to owners. This is regardless of the value of <see cref="Audience"/>.
-	/// In the example above, if Service B has been aquired by a guest, the attempt to acquire Service A will fail.</para>
+	/// <para>By default, the broker requires owner authorization when a client acquires a service,
+	/// including through another service. An audience match does not bypass this check.</para>
 	///
 	/// <para>When a service has implemented authorization to guard sensitive operations, it can opt-in to allowing
 	/// guest acquisition by setting this property to <see langword="true"/>.</para>
