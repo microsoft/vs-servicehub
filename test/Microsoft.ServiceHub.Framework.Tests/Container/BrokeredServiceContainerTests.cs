@@ -10,7 +10,6 @@ using Microsoft.ServiceHub.Framework.Testing;
 using Microsoft.VisualStudio.Shell.ServiceBroker;
 using Microsoft.VisualStudio.Threading;
 using Microsoft.VisualStudio.Utilities.ServiceBroker;
-using Nerdbank.Streams;
 using StreamJsonRpc;
 
 public class BrokeredServiceContainerTests : TestBase
@@ -46,6 +45,23 @@ public class BrokeredServiceContainerTests : TestBase
 
 	private interface IMockService3
 	{
+	}
+
+	[Fact]
+	public async Task LegacyExclusiveServerFlagDoesNotPreventLocalActivation()
+	{
+		LazyRegistrationBrokeredServiceContainer container = new(new TraceSource("Test"), isClientOfExclusiveServer: true);
+		container.RegisterServicesForTesting(new Dictionary<ServiceMoniker, ServiceRegistration>
+		{
+			{ FrameworkServices.Authorization.Moniker, new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: true) },
+			{ Descriptor.Moniker, new ServiceRegistration(ServiceAudience.Process, null, allowGuestClients: false) },
+		});
+		using IDisposable authorization = container.Proffer(this.serviceBroker, [FrameworkServices.Authorization.Moniker]);
+		using IDisposable proffer = container.Proffer(Descriptor, (mk, options, sb, ct) => new(new MockService()));
+
+		using IMockService? proxy = await container.GetFullAccessServiceBroker().GetProxyAsync<IMockService>(Descriptor, this.TimeoutToken);
+
+		Assert.NotNull(proxy);
 	}
 
 	[Fact]
@@ -141,30 +157,11 @@ public class BrokeredServiceContainerTests : TestBase
 
 	[Fact]
 	[Trait("CWE", "610")]
-	public async Task UntrustedRemoteBrokerWithMultiplexingDoesNotAdvertiseIpcPipe()
+	public void RejectsRetiredCrossMachineSource()
 	{
-		ServiceBrokerClientMetadata? receivedMetadata = null;
-		var remoteBroker = new MockRemoteServiceBroker
-		{
-			HandshakeCallback = metadata => receivedMetadata = metadata,
-		};
-
-		this.container.RegisterServices(new Dictionary<ServiceMoniker, ServiceRegistration>
-		{
-			{ Descriptor.Moniker, new ServiceRegistration(ServiceAudience.LiveShareGuest, null, allowGuestClients: true) },
-		});
-
-		(MultiplexingStream localMultiplexingStream, MultiplexingStream remoteMultiplexingStream) = await this.CreateMultiplexingStreamPairAsync();
-		using (localMultiplexingStream)
-		using (remoteMultiplexingStream)
-		using (this.container.ProfferRemoteBroker(remoteBroker, localMultiplexingStream, ServiceSource.UntrustedServer, [Descriptor.Moniker]))
-		{
-			Assert.Null(await this.serviceBroker.GetPipeAsync(Descriptor.Moniker, this.TimeoutToken));
-		}
-
-		Assert.NotNull(receivedMetadata);
-		RemoteServiceConnections advertisedRemoteConnections = receivedMetadata.Value.SupportedConnections & (RemoteServiceConnections.IpcPipe | RemoteServiceConnections.Multiplexing);
-		Assert.Equal(RemoteServiceConnections.Multiplexing, advertisedRemoteConnections);
+#pragma warning disable CS0618 // Verify a caller using the old enum value cannot proffer a broker.
+		Assert.Throws<NotSupportedException>(() => this.container.ProfferRemoteBroker(new MockRemoteServiceBroker(), ServiceSource.UntrustedServer, [Descriptor.Moniker]));
+#pragma warning restore CS0618
 	}
 
 	[Fact]
@@ -272,10 +269,10 @@ public class BrokeredServiceContainerTests : TestBase
 	public void GetServicesThatMayBeExpected_LoadsSynchronousRegistrationsOnce()
 	{
 		LazyRegistrationBrokeredServiceContainer container = new(new TraceSource("Test"));
-		container.SynchronousRegistrations.Add(Descriptor.Moniker, new ServiceRegistration(ServiceAudience.LiveShareGuest, null, allowGuestClients: false));
+		container.SynchronousRegistrations.Add(Descriptor.Moniker, new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: false));
 
-		List<ServiceMoniker> firstEnumeration = [.. container.GetServicesThatMayBeExpected(ServiceSource.TrustedServer)];
-		List<ServiceMoniker> secondEnumeration = [.. container.GetServicesThatMayBeExpected(ServiceSource.TrustedServer)];
+		List<ServiceMoniker> firstEnumeration = [.. container.GetServicesThatMayBeExpected(ServiceSource.OtherProcessOnSameMachine)];
+		List<ServiceMoniker> secondEnumeration = [.. container.GetServicesThatMayBeExpected(ServiceSource.OtherProcessOnSameMachine)];
 
 		Assert.Contains(Descriptor.Moniker, firstEnumeration);
 		Assert.Equal(firstEnumeration, secondEnumeration);
@@ -286,10 +283,10 @@ public class BrokeredServiceContainerTests : TestBase
 	public async Task GetServicesThatMayBeExpectedAsync_LoadsSynchronousRegistrationsOnce()
 	{
 		LazyRegistrationBrokeredServiceContainer container = new(new TraceSource("Test"));
-		container.SynchronousRegistrations.Add(Descriptor.Moniker, new ServiceRegistration(ServiceAudience.LiveShareGuest, null, allowGuestClients: false));
+		container.SynchronousRegistrations.Add(Descriptor.Moniker, new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: false));
 
-		List<ServiceMoniker> firstEnumeration = [.. await container.GetServicesThatMayBeExpectedAsync(ServiceSource.TrustedServer, this.TimeoutToken)];
-		List<ServiceMoniker> secondEnumeration = [.. await container.GetServicesThatMayBeExpectedAsync(ServiceSource.TrustedServer, this.TimeoutToken)];
+		List<ServiceMoniker> firstEnumeration = [.. await container.GetServicesThatMayBeExpectedAsync(ServiceSource.OtherProcessOnSameMachine, this.TimeoutToken)];
+		List<ServiceMoniker> secondEnumeration = [.. await container.GetServicesThatMayBeExpectedAsync(ServiceSource.OtherProcessOnSameMachine, this.TimeoutToken)];
 
 		Assert.Contains(Descriptor.Moniker, firstEnumeration);
 		Assert.Equal(firstEnumeration, secondEnumeration);
@@ -300,8 +297,8 @@ public class BrokeredServiceContainerTests : TestBase
 	public async Task LoadAllRegistrationsAsync_LoadsSynchronousAndAsynchronousRegistrationsOnce()
 	{
 		LazyRegistrationBrokeredServiceContainer container = new(new TraceSource("Test"));
-		container.SynchronousRegistrations.Add(Descriptor.Moniker, new ServiceRegistration(ServiceAudience.LiveShareGuest, null, allowGuestClients: false));
-		container.AsynchronousRegistrations.Add(Descriptor1_0.Moniker, new ServiceRegistration(ServiceAudience.LiveShareGuest, null, allowGuestClients: false));
+		container.SynchronousRegistrations.Add(Descriptor.Moniker, new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: false));
+		container.AsynchronousRegistrations.Add(Descriptor1_0.Moniker, new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: false));
 
 		await container.LoadAllRegistrationsForTestingAsync(this.TimeoutToken);
 		await container.LoadAllRegistrationsForTestingAsync(this.TimeoutToken);
@@ -455,14 +452,6 @@ public class BrokeredServiceContainerTests : TestBase
 		});
 	}
 
-	private async Task<(MultiplexingStream Local, MultiplexingStream Remote)> CreateMultiplexingStreamPairAsync()
-	{
-		(Stream, Stream) pair = FullDuplexStream.CreatePair();
-		Task<MultiplexingStream> localMultiplexingStream = MultiplexingStream.CreateAsync(pair.Item1, this.CreateTestMXStreamOptions(), this.TimeoutToken);
-		Task<MultiplexingStream> remoteMultiplexingStream = MultiplexingStream.CreateAsync(pair.Item2, this.CreateTestMXStreamOptions(isServer: true), this.TimeoutToken);
-		return (await localMultiplexingStream, await remoteMultiplexingStream);
-	}
-
 	private class MockService : IMockService, IMockService2, IMockService3
 	{
 		public void Dispose()
@@ -517,8 +506,8 @@ public class BrokeredServiceContainerTests : TestBase
 
 	private sealed class LazyRegistrationBrokeredServiceContainer : GlobalBrokeredServiceContainer
 	{
-		internal LazyRegistrationBrokeredServiceContainer(TraceSource traceSource)
-			: base(ImmutableDictionary<ServiceMoniker, ServiceRegistration>.Empty, isClientOfExclusiveServer: false, joinableTaskFactory: null, traceSource)
+		internal LazyRegistrationBrokeredServiceContainer(TraceSource traceSource, bool isClientOfExclusiveServer = false)
+			: base(ImmutableDictionary<ServiceMoniker, ServiceRegistration>.Empty, isClientOfExclusiveServer, joinableTaskFactory: null, traceSource)
 		{
 		}
 

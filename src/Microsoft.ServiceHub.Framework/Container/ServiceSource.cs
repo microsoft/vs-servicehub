@@ -19,26 +19,26 @@ public enum ServiceSource
 	OtherProcessOnSameMachine,
 
 	/// <summary>
-	/// The services are proffered by a remote server (e.g. Live Share host) that is under the control of the same user account as the local one (the guest who is joining the session).
+	/// Formerly identified a cross-machine server owned by the same user.
 	/// </summary>
+	[Obsolete("Cross-machine service sources are no longer supported.")]
 	TrustedServer,
 
 	/// <summary>
-	/// The services are proffered by a remote server (e.g. Live Share host) that is NOT under the control of the same user account as the local one (the guest who is joining the session).
+	/// Formerly identified a cross-machine server owned by another user.
 	/// </summary>
+	[Obsolete("Cross-machine service sources are no longer supported.")]
 	UntrustedServer,
 
 	/// <summary>
-	/// The services are proffered by a remote server that is under the control of the same user account as the local one
-	/// using an exclusive connection (that isn't the traditional Live Share sharing session).
-	/// For example a Codespace server.
+	/// Formerly identified the server of a cross-machine exclusive connection.
 	/// </summary>
+	[Obsolete("Cross-machine service sources are no longer supported.")]
 	TrustedExclusiveServer,
 
 	/// <summary>
-	/// The services are proffered by a remote <em>client</em> under the control of the same user account as the local one.
-	/// This is a special 1:1 relationship.
-	/// For example the client of a Codespace.
+	/// Formerly identified the client of a cross-machine exclusive connection.
 	/// </summary>
+	[Obsolete("Cross-machine service sources are no longer supported.")]
 	TrustedExclusiveClient,
 }

@@ -9,12 +9,10 @@ namespace Microsoft.ServiceHub.Framework.Services;
 
 /// <summary>
 /// Exposes details about availability of services proffered to the client.
-/// Obtainable from the <see cref="FrameworkServices.RemoteBrokeredServiceManifest"/> service.
 /// </summary>
 /// <remarks>
-/// The results are based on the caller.
-/// For example if an instance of this service is obtained by a Live Share guest
-/// the results from method calls may vary from an instance of this service obtained by a Codespaces client.
+/// The contract and <see cref="FrameworkServices.RemoteBrokeredServiceManifest"/> descriptor are retained for compatibility.
+/// The global brokered service container no longer registers this service.
 /// </remarks>
 [JsonRpcContract]
 [GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]

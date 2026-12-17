@@ -19,7 +19,7 @@ public class MissingServiceDiagnosticsTests : RpcTestBase<IMissingServiceDiagnos
 		MissingServiceAnalysis result = await this.ClientProxy.AnalyzeMissingServiceAsync(expectedMoniker, TestContext.Current.CancellationToken);
 
 		// Verify result was serialized properly.
-		Assert.Equal(ServiceSource.TrustedServer, result.ExpectedSource);
+		Assert.Equal(ServiceSource.OtherProcessOnSameMachine, result.ExpectedSource);
 		Assert.Equal(MissingBrokeredServiceErrorCode.NotLocallyRegistered, result.ErrorCode);
 
 		// Verify the parameter was serialized properly.

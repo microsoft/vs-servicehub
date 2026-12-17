@@ -55,7 +55,7 @@ public class ChaosMonkeyTests : TestBase
 	[Fact]
 	public async Task DenyRemote_LocalConsumer_LocalService_ServiceIsAvailable()
 	{
-		// DenyRemote only blocks services fulfilled by a remote provider, not locally proffered ones.
+		// Existing denyRemote configurations must not block local services.
 		this.RegisterAndProffer();
 		await this.ApplyChaosConfigAsync("denyRemote");
 
@@ -68,8 +68,7 @@ public class ChaosMonkeyTests : TestBase
 	public async Task DenyFromRemote_LocalConsumer_ServiceIsAvailable()
 	{
 		// GetProxyAsync is a local code path (isRemoteRequest=false), so DenyFromRemote allows it.
-		// AllClientsIncludingGuests ensures the audience isn't what's allowing the request.
-		this.RegisterAndProffer(ServiceAudience.AllClientsIncludingGuests);
+		this.RegisterAndProffer();
 		await this.ApplyChaosConfigAsync("denyFromRemote");
 
 		IServiceBroker broker = this.container.GetFullAccessServiceBroker();
@@ -81,11 +80,11 @@ public class ChaosMonkeyTests : TestBase
 	public async Task DenyFromRemote_RemoteConsumer_ServiceIsDenied()
 	{
 		// RequestServiceChannelAsync is the only code path that sets isRemoteRequest=true.
-		this.RegisterAndProffer(ServiceAudience.AllClientsIncludingGuests);
+		this.RegisterAndProffer();
 		await this.ApplyChaosConfigAsync("denyFromRemote");
 
 		IRemoteServiceBroker remoteBroker = this.container.GetLimitedAccessRemoteServiceBroker(
-			ServiceAudience.LiveShareGuest,
+			ServiceAudience.Local,
 			ImmutableDictionary<string, string>.Empty,
 			ClientCredentialsPolicy.RequestOverridesDefault);
 		await remoteBroker.HandshakeAsync(
@@ -103,7 +102,7 @@ public class ChaosMonkeyTests : TestBase
 	{
 		// Verifies DenyFromRemote blocks remote-origin requests even when the service
 		// would be fulfilled by a remote ServiceSource (OtherProcessOnSameMachine).
-		this.RegisterAndProffer(ServiceAudience.AllClientsIncludingGuests);
+		this.RegisterService();
 		using IDisposable remoteBrokerProffer = this.container.ProfferRemoteBroker(
 			new EmptyServiceBroker(),
 			ServiceSource.OtherProcessOnSameMachine,
@@ -111,7 +110,7 @@ public class ChaosMonkeyTests : TestBase
 		await this.ApplyChaosConfigAsync("denyFromRemote");
 
 		IRemoteServiceBroker remoteBroker = this.container.GetLimitedAccessRemoteServiceBroker(
-			ServiceAudience.LiveShareGuest,
+			ServiceAudience.Local,
 			ImmutableDictionary<string, string>.Empty,
 			ClientCredentialsPolicy.RequestOverridesDefault);
 		await remoteBroker.HandshakeAsync(
@@ -127,13 +126,13 @@ public class ChaosMonkeyTests : TestBase
 	[Fact]
 	public async Task DenyFromRemote_LimitedAccessLocalConsumer_ServiceIsAvailable()
 	{
-		// Same LiveShareGuest audience as the remote test, but via GetProxyAsync (isRemoteRequest=false).
+		// Same audience as the remote test, but via GetProxyAsync (isRemoteRequest=false).
 		// Proves it's the entry point, not the audience, that triggers DenyFromRemote.
-		this.RegisterAndProffer(ServiceAudience.AllClientsIncludingGuests);
+		this.RegisterAndProffer();
 		await this.ApplyChaosConfigAsync("denyFromRemote");
 
 		IServiceBroker broker = this.container.GetLimitedAccessServiceBroker(
-			ServiceAudience.LiveShareGuest,
+			ServiceAudience.Local,
 			ImmutableDictionary<string, string>.Empty,
 			ClientCredentialsPolicy.RequestOverridesDefault);
 		using IMockService? proxy = await broker.GetProxyAsync<IMockService>(Descriptor, this.TimeoutToken);
@@ -144,11 +143,11 @@ public class ChaosMonkeyTests : TestBase
 	public async Task DenyAll_RemoteConsumer_ServiceIsDenied()
 	{
 		// Exercises the remote entry point to confirm DenyAll blocks it too.
-		this.RegisterAndProffer(ServiceAudience.AllClientsIncludingGuests);
+		this.RegisterAndProffer();
 		await this.ApplyChaosConfigAsync("denyAll");
 
 		IRemoteServiceBroker remoteBroker = this.container.GetLimitedAccessRemoteServiceBroker(
-			ServiceAudience.LiveShareGuest,
+			ServiceAudience.Local,
 			ImmutableDictionary<string, string>.Empty,
 			ClientCredentialsPolicy.RequestOverridesDefault);
 		await remoteBroker.HandshakeAsync(
@@ -172,27 +171,31 @@ public class ChaosMonkeyTests : TestBase
 	}
 
 	[Fact]
-	public async Task NoChaosConfig_RemoteConsumer_ServiceIsAvailable()
+	public async Task NoChaosConfig_LimitedAccessLocalConsumer_ServiceIsAvailable()
 	{
 		// Uses GetProxyAsync (not RequestServiceChannelAsync), so isRemoteRequest=false.
-		this.RegisterAndProffer(ServiceAudience.AllClientsIncludingGuests);
+		this.RegisterAndProffer();
 
 		IServiceBroker broker = this.container.GetLimitedAccessServiceBroker(
-			ServiceAudience.LiveShareGuest,
+			ServiceAudience.Local,
 			ImmutableDictionary<string, string>.Empty,
 			ClientCredentialsPolicy.RequestOverridesDefault);
 		using IMockService? proxy = await broker.GetProxyAsync<IMockService>(Descriptor, this.TimeoutToken);
 		Assert.NotNull(proxy);
 	}
 
-	private void RegisterAndProffer(ServiceAudience audience = ServiceAudience.Local)
+	private void RegisterAndProffer()
+	{
+		this.RegisterService();
+		this.container.Proffer(Descriptor, (mk, options, sb, ct) => new ValueTask<object?>(new MockService()));
+	}
+
+	private void RegisterService()
 	{
 		this.container.RegisterServices(new Dictionary<ServiceMoniker, ServiceRegistration>
 		{
-			{ Descriptor.Moniker, new ServiceRegistration(audience, null, allowGuestClients: audience.HasFlag(ServiceAudience.LiveShareGuest)) },
+			{ Descriptor.Moniker, new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: false) },
 		});
-
-		this.container.Proffer(Descriptor, (mk, options, sb, ct) => new ValueTask<object?>(new MockService()));
 	}
 
 	private async Task ApplyChaosConfigAsync(string availability)

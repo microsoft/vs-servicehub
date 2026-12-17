@@ -10,12 +10,12 @@ export enum ServiceSource {
 	otherProcessOnSameMachine,
 
 	/**
-	 * The services are proffered by a remote server (e.g. Live Share host) that is under the control of the same user account as the local one (the guest who is joining the session).
+	 * @deprecated Cross-machine service sources are no longer supported.
 	 */
 	trustedServer,
 
 	/**
-	 * The services are proffered by a remote server (e.g. Live Share host) that is NOT under the control of the same user account as the local one (the guest who is joining the session).
+	 * @deprecated Cross-machine service sources are no longer supported.
 	 */
 	untrustedServer,
 }

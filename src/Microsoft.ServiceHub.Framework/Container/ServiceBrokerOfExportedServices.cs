@@ -306,7 +306,7 @@ public abstract class ServiceBrokerOfExportedServices : IServiceBroker
 
 			authorizationService = await contextualServiceBroker.GetProxyAsync<IAuthorizationService>(FrameworkServices.Authorization, cancellationToken).ConfigureAwait(false);
 			Assumes.Present(authorizationService);
-			if (!serviceRegistration.AllowGuestClients && !await authorizationService.CheckAuthorizationAsync(ClientIsOwnerProtectedOperation, cancellationToken).ConfigureAwait(false))
+			if (serviceRegistration.RequiresOwnerAuthorization && !await authorizationService.CheckAuthorizationAsync(ClientIsOwnerProtectedOperation, cancellationToken).ConfigureAwait(false))
 			{
 				if (traceSource.Switch.ShouldTrace(TraceEventType.Warning))
 				{

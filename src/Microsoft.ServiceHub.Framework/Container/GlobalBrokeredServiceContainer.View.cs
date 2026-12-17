@@ -52,6 +52,7 @@ public abstract partial class GlobalBrokeredServiceContainer
 		/// <param name="clientUICulture">The value to apply to service requests when <see cref="ServiceActivationOptions.ClientUICulture"/> is <see langword="null"/>.</param>
 		internal View(GlobalBrokeredServiceContainer container, ServiceAudience audience, IReadOnlyDictionary<string, string> clientCredentials, ClientCredentialsPolicy clientCredentialsPolicy, CultureInfo? clientCulture = null, CultureInfo? clientUICulture = null)
 		{
+			Requires.Argument(ServiceRegistration.IsSupportedAudience(audience), nameof(audience), "Cross-machine service audiences are no longer supported.");
 			this.container = container ?? throw new ArgumentNullException(nameof(container));
 			this.Audience = audience;
 			this.clientCredentials = clientCredentials ?? throw new ArgumentNullException(nameof(clientCredentials));
@@ -382,16 +383,7 @@ public abstract partial class GlobalBrokeredServiceContainer
 		}
 
 		/// <inheritdoc />
-		public async Task CancelServiceRequestAsync(Guid serviceRequestId)
-		{
-			// Try sending the cancellation to all remote sources since we don't know which one actually handled the request
-			// that's being canceled. Checking if a request should be canceled by the broker should be relatively cheap and
-			// since request ids are guids there's no risk of id collisions
-			foreach (IProffered proffered in this.container.remoteSources.Values)
-			{
-				await proffered.CancelServiceRequestAsync(serviceRequestId).ConfigureAwait(false);
-			}
-		}
+		public Task CancelServiceRequestAsync(Guid serviceRequestId) => Task.CompletedTask;
 
 		/// <summary>
 		/// Raises the <see cref="IServiceBroker.AvailabilityChanged"/> event.
@@ -427,8 +419,6 @@ public abstract partial class GlobalBrokeredServiceContainer
 						{
 							// This change came from a change to the proffering tables (not just an backing service broker internal change).
 							// Further filter down by verifying that the proffering source for each service was *actually* impacted.
-							// If a local service proffering changed, but we're connected to a remote environment where the service is expected to come from,
-							// then there's no meaningful change to the service from the consumer's perspective for example.
 							bool oldResult = this.container.TryGetProfferingSource(oldIndex, moniker, this.Audience, isRemoteRequest: false, out IProffered? oldProffered, out _);
 							bool newResult = this.container.TryGetProfferingSource(moniker, this.Audience, isRemoteRequest: false, out IProffered? newProffered, out _);
 							if (oldResult == newResult && oldProffered == newProffered)

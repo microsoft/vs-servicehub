@@ -13,6 +13,7 @@ public partial class GlobalBrokeredServiceContainer
 	/// <summary>
 	/// Exposes details about availability of locally proffered services for clients with a specific audience.
 	/// </summary>
+	[Obsolete("The container no longer registers the remote brokered service manifest.")]
 	protected class BrokeredServiceManifest : IBrokeredServiceManifest
 	{
 		private readonly GlobalBrokeredServiceContainer container;

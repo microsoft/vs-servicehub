@@ -20,13 +20,9 @@ import { ServiceMoniker } from '../ServiceMoniker'
 import { ServiceRpcDescriptor } from '../ServiceRpcDescriptor'
 
 export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer {
-	/** Defines the order of sources to check for remote services. */
-	private static readonly preferredSourceOrderForRemoteServices = [ServiceSource.trustedServer, ServiceSource.untrustedServer]
-
 	/** Defines the order of sources to check for locally proffered services. */
 	private static readonly preferredSourceOrderForLocalServices = [ServiceSource.sameProcess, ServiceSource.otherProcessOnSameMachine]
 
-	private remoteSources = immutable.Map<ServiceSource, IProffered>()
 	private profferedServiceIndex = immutable.Map<ServiceSource, immutable.Map<ServiceMonikerValue, IProffered>>()
 	private registeredServices = immutable.Map<ServiceMonikerValue, ServiceRegistration>()
 
@@ -83,13 +79,17 @@ export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer
 			throw new Error('Use the proffer method for local services when they are in the same process.')
 		}
 
+		if (source !== ServiceSource.otherProcessOnSameMachine) {
+			throw new Error(`Service source '${source}' is not supported.`)
+		}
+
 		return this.profferInternal(
 			new ProfferedRemoteServiceBroker(
 				this,
 				serviceBroker,
 				multiplexingStream,
 				source,
-				this.getAllowedMonikers(source, serviceMonikers?.map(ServiceMonikerValue.from) ?? null)
+				this.getAllowedMonikers(serviceMonikers?.map(ServiceMonikerValue.from) ?? null)
 			)
 		)
 	}
@@ -99,7 +99,7 @@ export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer
 	}
 
 	/**
-	 * Gets a service broker that targets an out of proc and/or less trusted consumer.
+	 * Gets a filtered service broker for a consumer on the same machine.
 	 * @param audience The architectural position of the consumer.
 	 * @param clientCredentials The client credentials to associate with this consumer, if less trusted.
 	 * @param credentialPolicy How to apply the client credentials to individual service requests.
@@ -111,10 +111,6 @@ export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer
 		credentialPolicy: ClientCredentialsPolicy
 	): IServiceBroker & IRemoteServiceBroker {
 		return new View(this, audience, clientCredentials, credentialPolicy)
-	}
-
-	private static isLocalConsumer(filter: ServiceAudience) {
-		return (filter & ~ServiceAudience.local) === ServiceAudience.none
 	}
 
 	getSecureServiceBroker(options?: ServiceActivationOptions): IServiceBroker {
@@ -151,17 +147,6 @@ export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer
 			}
 		}
 
-		// If the consumer is local, we're willing to provide services to them from remote sources.
-		// Specifically: We don't provide remote consumers with remote services.
-		// We do NOT check whether the consuming (local) audience should have visibility into the remotely acquired services
-		// because the audience check was performed and services filtered when the remote service broker was originally proffered.
-		let anyRemoteSourceExists = false
-		if (GlobalBrokeredServiceContainer.isLocalConsumer(consumingAudience)) {
-			// TODO: search remote sources
-		}
-
-		// For locally proffered services, we first check that the consuming audience is allowed to see it.
-		// We only reach this far if the requested service was not expected to come from a remote source that we checked above.
 		if (!registration.isExposedTo(consumingAudience)) {
 			return {
 				errorCode: MissingBrokeredServiceErrorCode.serviceAudienceMismatch,
@@ -199,22 +184,9 @@ export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer
 
 	removeRegistrations(proffered: IProffered) {
 		const oldIndex = this.profferedServiceIndex
-		switch (proffered.source) {
-			case ServiceSource.sameProcess:
-			case ServiceSource.otherProcessOnSameMachine:
-				let profferedServices = this.profferedServiceIndex.get(proffered.source)
-				if (profferedServices) {
-					profferedServices = profferedServices.removeAll(proffered.monikers)
-					this.profferedServiceIndex = this.profferedServiceIndex.set(proffered.source, profferedServices)
-				}
-
-				break
-
-			default:
-				// Non-local sources are only allowed to proffer one thing, so remove that.
-				this.profferedServiceIndex = this.profferedServiceIndex.remove(proffered.source)
-				this.remoteSources = this.remoteSources.remove(proffered.source)
-				break
+		const profferedServices = this.profferedServiceIndex.get(proffered.source)
+		if (profferedServices) {
+			this.profferedServiceIndex = this.profferedServiceIndex.set(proffered.source, profferedServices.removeAll(proffered.monikers))
 		}
 
 		this.onAvailabilityChanged(oldIndex, proffered)
@@ -229,76 +201,16 @@ export class GlobalBrokeredServiceContainer implements IBrokeredServiceContainer
 	}
 
 	/**
-	 * Filters the registered service monikers to those that should be visible to our process from a given source
-	 * then optionally intersects that set with another set.
-	 * @param source The source of services that we should filter our registered list of services to.
-	 * @param serviceMonikers The set of monikers to optionally intersect the filtered registered services with.
-	 * @returns The filtered, intersected set of monikers.
+	 * Indexes registered same-machine services; activation still checks the consumer's audience.
 	 */
-	private getAllowedMonikers(source: ServiceSource, serviceMonikers: readonly ServiceMonikerValue[] | null) {
-		// Determine what service audience would be required on any service registration
-		// in order for us to be willing to consume the proffered service, considering our position
-		// relative to the service source.
-		// For example if the services are coming from a Codespace Server,
-		// then we would only consume services from it that we know are exposed to a Codespace Client.
-		const ourAudienceRelativeToSource = GlobalBrokeredServiceContainer.convertRemoteSourceToLocalAudience(source)
-
-		// We need to look up the monikers for all the services that are allowed to come from this source.
-		// We consider the service consumable from the remote if and only if
-		// we would expose it over the same kind of connection if we were on the proffering side.
-		// When "remote" is just another process on this same machine (e.g. ServiceHub),
-		// we index the service even if this process can't consume it so we can expose it remotely.
-		// TryGetProfferingSource will prevent *this* process from consuming when Local isn't an audience.
-		const allowedMonikers: ServiceMonikerValue[] = []
-		if (serviceMonikers === null) {
-			for (let [moniker, registration] of this.registeredServices) {
-				// We consider the service consumable from the remote if and only if
-				// we would expose it over the same kind of connection if we were on the proffering side.
-				// When "remote" is just another process on this same machine (e.g. ServiceHub),
-				// we index the service even if this process can't consume it so we can expose it remotely.
-				// TryGetProfferingSource will prevent *this* process from consuming when Local isn't an audience.
-				if (
-					(registration.audience & ourAudienceRelativeToSource) === ourAudienceRelativeToSource ||
-					source === ServiceSource.otherProcessOnSameMachine
-				) {
-					allowedMonikers.push(moniker)
-				}
-			}
-		} else {
-			for (let moniker of serviceMonikers) {
-				const registration = this.registeredServices.get(moniker)
-				if (
-					registration &&
-					((registration.audience & ourAudienceRelativeToSource) === ourAudienceRelativeToSource ||
-						source === ServiceSource.otherProcessOnSameMachine)
-				) {
-					allowedMonikers.push(moniker)
-				}
-			}
-		}
-
-		return allowedMonikers
-	}
-
-	private static convertRemoteSourceToLocalAudience(source: ServiceSource): ServiceAudience {
-		switch (source) {
-			case ServiceSource.otherProcessOnSameMachine:
-				return ServiceAudience.local
-			case ServiceSource.trustedServer:
-				return ServiceAudience.liveShareGuest
-			case ServiceSource.untrustedServer:
-				return ServiceAudience.liveShareGuest
-			default:
-				throw new Error(`Source not recognized: ${source}`)
-		}
+	private getAllowedMonikers(serviceMonikers: readonly ServiceMonikerValue[] | null) {
+		return serviceMonikers === null
+			? [...this.registeredServices.keys()]
+			: serviceMonikers.filter(moniker => this.registeredServices.has(moniker))
 	}
 
 	private profferInternal(proffered: IProffered): IDisposable {
 		const oldIndex = this.profferedServiceIndex
-
-		if (proffered.source > ServiceSource.otherProcessOnSameMachine) {
-			this.remoteSources.set(proffered.source, proffered)
-		}
 
 		let monikerAndProffer: immutable.Map<ServiceMonikerValue, IProffered> = this.profferedServiceIndex.get(proffered.source) ?? immutable.Map()
 		const unregisteredMonikers: ServiceMoniker[] = []

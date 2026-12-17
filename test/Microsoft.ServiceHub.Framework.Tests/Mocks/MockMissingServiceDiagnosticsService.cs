@@ -11,6 +11,6 @@ public class MockMissingServiceDiagnosticsService : IMissingServiceDiagnosticsSe
 	public Task<MissingServiceAnalysis> AnalyzeMissingServiceAsync(ServiceMoniker missingServiceMoniker, CancellationToken cancellationToken)
 	{
 		this.LastReceivedMoniker = missingServiceMoniker;
-		return Task.FromResult(new MissingServiceAnalysis(MissingBrokeredServiceErrorCode.NotLocallyRegistered, ServiceSource.TrustedServer));
+		return Task.FromResult(new MissingServiceAnalysis(MissingBrokeredServiceErrorCode.NotLocallyRegistered, ServiceSource.OtherProcessOnSameMachine));
 	}
 }

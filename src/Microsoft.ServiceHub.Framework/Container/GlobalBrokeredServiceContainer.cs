@@ -6,7 +6,6 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.ServiceHub.Framework;
-using Microsoft.ServiceHub.Framework.Services;
 using Microsoft.VisualStudio.Shell.ServiceBroker;
 using Microsoft.VisualStudio.Threading;
 using Nerdbank.Streams;
@@ -34,11 +33,6 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	/// The maximum <see cref="ServiceMoniker.Name"/> length to store in the negative cache.
 	/// </summary>
 	private const int MaxNilMarkedMonikerNameLength = 250;
-
-	/// <summary>
-	/// Defines the order of sources to check for remote services.
-	/// </summary>
-	private static readonly ServiceSource[] PreferredSourceOrderForRemoteServices = new ServiceSource[] { ServiceSource.TrustedExclusiveClient, ServiceSource.TrustedExclusiveServer, ServiceSource.TrustedServer, ServiceSource.UntrustedServer };
 
 	/// <summary>
 	/// Defines the order of sources to check for locally proffered services.
@@ -74,22 +68,9 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	private ImmutableDictionary<ServiceMoniker, ServiceRegistration> registeredServices;
 
 	/// <summary>
-	/// A value indicating whether this process is dedicated as a client of a Codespace.
-	/// </summary>
-	/// <remarks>
-	/// If we're running in a Codespace client, block all local services that may be obtained from the Codespace server.
-	/// </remarks>
-	private bool isClientOfExclusiveServer;
-
-	/// <summary>
 	/// A dictionary for looking up a proffered service by a source and moniker.
 	/// </summary>
 	private ImmutableDictionary<ServiceSource, ImmutableDictionary<ServiceMoniker, IProffered>> profferedServiceIndex = ImmutableDictionary<ServiceSource, ImmutableDictionary<ServiceMoniker, IProffered>>.Empty;
-
-	/// <summary>
-	/// The remote sources from which we can expect services and the proffering sources for them.
-	/// </summary>
-	private ImmutableDictionary<ServiceSource, IProffered> remoteSources = ImmutableDictionary<ServiceSource, IProffered>.Empty;
 
 	/// <summary>
 	/// Tracks service monikers that have been checked for lazy-load but not found (nil-sentinel).
@@ -103,22 +84,17 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	/// A map of service monikers to their registration details.
 	/// Only registered services will be obtainable from the <see cref="IServiceBroker"/> returned from methods on this class.
 	/// </param>
-	/// <param name="isClientOfExclusiveServer"><see langword="true"/> when this process is or will be connected to a dedicated, trusted server (e.g. a Codespace) that will provide the environment to this client; <see langword="false"/> otherwise.</param>
+	/// <param name="isClientOfExclusiveServer">Ignored. Retained for binary compatibility.</param>
 	/// <param name="joinableTaskFactory">An optional <see cref="JoinableTaskFactory"/> to use when scheduling async work, to avoid deadlocks in an application with a main thread.</param>
 	/// <param name="traceSource">A means of logging.</param>
 	protected GlobalBrokeredServiceContainer(ImmutableDictionary<ServiceMoniker, ServiceRegistration> services, bool isClientOfExclusiveServer, JoinableTaskFactory? joinableTaskFactory, TraceSource traceSource)
 	{
 		this.registeredServices = services;
-		this.isClientOfExclusiveServer = isClientOfExclusiveServer;
 		this.joinableTaskFactory = joinableTaskFactory;
 		this.traceSource = traceSource;
 		this.loadAllRegistrationsAsync = new AsyncLazyInitializer(() => this.LoadAllRegistrationsCoreAsync().AsTask(), joinableTaskFactory);
 
 		// Add built-in services.
-		this.ProfferIntrinsicService(
-			FrameworkServices.RemoteBrokeredServiceManifest,
-			new ServiceRegistration((ServiceAudience.RemoteExclusiveServer | ServiceAudience.AllClientsIncludingGuests) & ~ServiceAudience.Local, null, allowGuestClients: true),
-			(view, mk, options, sb, ct) => new ValueTask<object?>(new BrokeredServiceManifest(this, view.Audience)));
 		this.ProfferIntrinsicService(
 			MissingServiceDiagnostics,
 			new ServiceRegistration(ServiceAudience.Local, null, allowGuestClients: false),
@@ -168,12 +144,12 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 #pragma warning disable RS0026 // Do not add multiple public overloads with optional parameters
 
 	/// <summary>
-	/// Proffers services offered by a remote <see cref="IServiceBroker"/> for access by this container.
+	/// Proffers services offered by an <see cref="IServiceBroker"/> in another process on this machine.
 	/// </summary>
-	/// <param name="serviceBroker">The service broker for remote services.</param>
-	/// <param name="source">Where the remote services that are being proffered come from.</param>
+	/// <param name="serviceBroker">The service broker for out-of-process services.</param>
+	/// <param name="source">Must be <see cref="ServiceSource.OtherProcessOnSameMachine"/>.</param>
 	/// <param name="serviceMonikers">
-	/// The set of service monikers that may be requested of this service broker. May be null for truly remote brokers that we don't know the full set of services for.
+	/// The set of service monikers that may be requested of this service broker, or null if the full set is unknown.
 	/// Only services registered with this container will ever be requested from this <paramref name="serviceBroker"/>.
 	/// </param>
 	/// <returns>A value that can be disposed to remove this <paramref name="serviceBroker"/> from the container.</returns>
@@ -244,17 +220,15 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	/// <code><![CDATA[
 	///  {
 	///    "perspectiveAudience": "Process",
-	///    "activeRemoteSources" : [ "TrustedServer" ],
 	///    "brokeredServices": [
 	///      {
 	///        name: "Calculator",
 	///        version: "1.0",
-	///        audience: "Local, Process, Guest",
+	///        audience: "Local",
 	///        allowGuestClients: false,
-	///        profferingPackage: "{28074D43-B498-47FE-97CF-4A182DA71C59}"
+	///        profferingPackage: "{28074D43-B498-47FE-97CF-4A182DA71C59}",
 	///        profferedLocally: true,
-	///        activeSource: "TrustedServer",
-	///        includedByRemoteSourceManifest: true
+	///        activeSource: "SameProcess"
 	///      },
 	///      {
 	///        // ...
@@ -276,18 +250,19 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	}
 
 	/// <summary>
-	/// Returns the services that are registered locally that *may* be proffered by a particular remote source.
+	/// Returns the services registered locally that may be proffered by another process on this machine.
 	/// </summary>
-	/// <param name="remoteSource">The source of services.</param>
+	/// <param name="remoteSource">Must be <see cref="ServiceSource.OtherProcessOnSameMachine"/>.</param>
 	/// <returns>A sequence of registered services that we may expect from the source.</returns>
 	[Obsolete($"Use {nameof(GetServicesThatMayBeExpectedAsync)} instead for results guaranteed to include all registered services.")]
 	public IEnumerable<ServiceMoniker> GetServicesThatMayBeExpected(ServiceSource remoteSource)
 	{
+		VerifySameMachineSource(remoteSource);
 		this.LoadAllRegistrations();
 
 		foreach (KeyValuePair<ServiceMoniker, ServiceRegistration> tuple in this.registeredServices)
 		{
-			if (tuple.Value.IsExposedTo(ConvertRemoteSourceToLocalAudience(remoteSource)))
+			if (tuple.Value.IsExposedTo(ServiceAudience.Local))
 			{
 				yield return tuple.Key;
 			}
@@ -302,9 +277,10 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	/// <returns>A sequence of registered services that we may expect from the source.</returns>
 	public async ValueTask<ImmutableArray<ServiceMoniker>> GetServicesThatMayBeExpectedAsync(ServiceSource remoteSource, CancellationToken cancellationToken = default)
 	{
+		VerifySameMachineSource(remoteSource);
 		await this.LoadAllRegistrationsAsync(cancellationToken).ConfigureAwait(false);
 
-		return [.. this.registeredServices.Where(tuple => tuple.Value.IsExposedTo(ConvertRemoteSourceToLocalAudience(remoteSource))).Select(tuple => tuple.Key)];
+		return [.. this.registeredServices.Where(tuple => tuple.Value.IsExposedTo(ServiceAudience.Local)).Select(tuple => tuple.Key)];
 	}
 
 	/// <summary>
@@ -598,6 +574,10 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	protected virtual IDisposable Proffer(IProffered proffered)
 	{
 		Requires.NotNull(proffered);
+		if (proffered.Source != ServiceSource.SameProcess)
+		{
+			VerifySameMachineSource(proffered.Source);
+		}
 
 		// Collect unregisteredMonikers *before* entering our lock
 		// since TryLookupServiceRegistrationWithLazy may call into a virtual method that could deadlock if it tries to acquire our lock.
@@ -614,11 +594,6 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 		lock (this.syncObject)
 		{
 			oldIndex = this.profferedServiceIndex;
-
-			if (proffered.Source > ServiceSource.OtherProcessOnSameMachine)
-			{
-				this.remoteSources = this.remoteSources.Add(proffered.Source, proffered);
-			}
 
 			if (!this.profferedServiceIndex.TryGetValue(proffered.Source, out ImmutableDictionary<ServiceMoniker, IProffered>? monikerAndProffer))
 			{
@@ -664,25 +639,17 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	{
 	}
 
-	private static ServiceAudience ConvertRemoteSourceToLocalAudience(ServiceSource source)
-	{
-		return source switch
-		{
-			ServiceSource.OtherProcessOnSameMachine => ServiceAudience.Local,
-			ServiceSource.TrustedExclusiveServer => ServiceAudience.RemoteExclusiveClient,
-			ServiceSource.TrustedExclusiveClient => ServiceAudience.RemoteExclusiveServer,
-			ServiceSource.TrustedServer => ServiceAudience.LiveShareGuest,
-			ServiceSource.UntrustedServer => ServiceAudience.LiveShareGuest,
-			_ => throw new NotSupportedException(),
-		};
-	}
-
 	/// <summary>
-	/// Gets a value indicating whether a given service audience represents a local consumer (vs. a remote one).
+	/// Verifies that an out-of-process broker belongs to the same machine.
 	/// </summary>
-	/// <param name="filter">The filter in effect on the <see cref="IServiceBroker"/>.</param>
-	/// <returns><see langword="true"/> if the filter represents a local consumer; <see langword="false"/> if a remote one.</returns>
-	private static bool IsLocalConsumer(ServiceAudience filter) => (filter & ~ServiceAudience.Local) == ServiceAudience.None;
+	/// <param name="source">The source of the broker.</param>
+	private static void VerifySameMachineSource(ServiceSource source)
+	{
+		if (source != ServiceSource.OtherProcessOnSameMachine)
+		{
+			throw new NotSupportedException($"Service source '{source}' is not supported.");
+		}
+	}
 
 	/// <summary>
 	/// Gets a JSON object that describes the current state of the container, including all registered services, proffer services, brokers, connections, etc.
@@ -699,36 +666,17 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 
 		var json = new JObject();
 
-		IServiceBroker serviceBroker = this.GetFullAccessServiceBroker();
-		var remoteServices = new HashSet<ServiceMoniker>();
-		IBrokeredServiceManifest? manifest = await serviceBroker.GetProxyAsync<IBrokeredServiceManifest>(FrameworkServices.RemoteBrokeredServiceManifest, cancellationToken).ConfigureAwait(false);
-		try
-		{
-			if (manifest != null)
-			{
-				remoteServices.UnionWith(await manifest.GetAvailableServicesAsync(cancellationToken).ConfigureAwait(false));
-			}
-		}
-		finally
-		{
-			(manifest as IDisposable)?.Dispose();
-		}
-
 		json["perspectiveAudience"] = serviceAudience.ToString();
-		json["activeRemoteSources"] = new JArray(this.remoteSources.Keys.Select(s => s.ToString()));
-		json["localServicesBlockedDueToExclusiveClient"] = this.isClientOfExclusiveServer;
 		json["brokeredServices"] = new JArray(
 			from serviceRegistration in this.registeredServices
 			select new JObject(
 				new JProperty("name", serviceRegistration.Key.Name),
 				new JProperty("version", serviceRegistration.Key.Version?.ToString()),
 				new JProperty("audience", serviceRegistration.Value.Audience.ToString()),
-				new JProperty("allowGuestClients", serviceRegistration.Value.AllowGuestClients),
+				new JProperty("allowGuestClients", !serviceRegistration.Value.RequiresOwnerAuthorization),
 				new JProperty("profferingPackage", serviceRegistration.Value.ProfferingPackageId),
 				new JProperty("profferedLocally", IsProfferedLocally(serviceRegistration.Key)),
-				new JProperty("activeSource", GetActiveSource(serviceRegistration.Key)?.ToString()),
-				new JProperty("localSourceBlockedByExclusiveClient", this.IsLocalProfferedServiceBlockedOnExclusiveClient(serviceRegistration.Value, serviceAudience)),
-				new JProperty("includedByRemoteSourceManifest", remoteServices?.Contains(serviceRegistration.Key))));
+				new JProperty("activeSource", GetActiveSource(serviceRegistration.Key)?.ToString())));
 
 		return json;
 
@@ -758,34 +706,12 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 	/// <returns>The filtered, intersected set of monikers.</returns>
 	private ImmutableHashSet<ServiceMoniker> GetAllowedMonikers(ServiceSource source, ImmutableHashSet<ServiceMoniker>? serviceMonikers)
 	{
+		VerifySameMachineSource(source);
 		this.LoadAllRegistrations();
 
-		// Determine what service audience would be required on any service registration
-		// in order for us to be willing to consume the proffered service, considering our position
-		// relative to the service source.
-		// For example if the services are coming from a Codespace Server,
-		// then we would only consume services from it that we know are exposed to a Codespace Client.
-		ServiceAudience ourAudienceRelativeToSource = ConvertRemoteSourceToLocalAudience(source);
-
-		// We need to look up the monikers for all the services that are allowed to come from this source.
-		ImmutableHashSet<ServiceMoniker>.Builder allowedMonikers = ImmutableHashSet.CreateBuilder<ServiceMoniker>();
-		foreach ((ServiceMoniker moniker, ServiceRegistration registration) in this.registeredServices)
-		{
-			// We consider the service consumable from the remote if and only if
-			// we would expose it over the same kind of connection if we were on the proffering side.
-			// When "remote" is just another process on this same machine (e.g. ServiceHub),
-			// we index the service even if this process can't consume it so we can expose it remotely.
-			// TryGetProfferingSource will prevent *this* process from consuming when Local isn't an audience.
-			if ((registration.Audience & ourAudienceRelativeToSource) == ourAudienceRelativeToSource || source == ServiceSource.OtherProcessOnSameMachine)
-			{
-				if (serviceMonikers == null || serviceMonikers.Contains(moniker))
-				{
-					allowedMonikers.Add(moniker);
-				}
-			}
-		}
-
-		return allowedMonikers.ToImmutable();
+		// Index every registered same-machine service; activation still checks the consumer's audience.
+		IEnumerable<ServiceMoniker> registeredMonikers = this.registeredServices.Keys;
+		return (serviceMonikers is null ? registeredMonikers : registeredMonikers.Where(serviceMonikers.Contains)).ToImmutableHashSet();
 	}
 
 	private bool IsPackageLoaded(object packageId)
@@ -817,22 +743,10 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 		{
 			oldIndex = this.profferedServiceIndex;
 
-			switch (proffered.Source)
+			if (this.profferedServiceIndex.TryGetValue(proffered.Source, out ImmutableDictionary<ServiceMoniker, IProffered>? profferedServices))
 			{
-				case ServiceSource.SameProcess:
-				case ServiceSource.OtherProcessOnSameMachine:
-					if (this.profferedServiceIndex.TryGetValue(proffered.Source, out ImmutableDictionary<ServiceMoniker, IProffered>? profferedServices))
-					{
-						profferedServices = profferedServices.RemoveRange(proffered.Monikers);
-						this.profferedServiceIndex = this.profferedServiceIndex.SetItem(proffered.Source, profferedServices);
-					}
-
-					break;
-				default:
-					// Non-local sources are only allowed to proffer one thing, so remove that.
-					this.profferedServiceIndex = this.profferedServiceIndex.Remove(proffered.Source);
-					this.remoteSources = this.remoteSources.Remove(proffered.Source);
-					break;
+				profferedServices = profferedServices.RemoveRange(proffered.Monikers);
+				this.profferedServiceIndex = this.profferedServiceIndex.SetItem(proffered.Source, profferedServices);
 			}
 		}
 
@@ -919,13 +833,12 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 			return false;
 		}
 
-		(proffered, errorCode) = this.ResolveProfferingSource(this.profferedServiceIndex, serviceMoniker, consumingAudience, availability, serviceRegistration, matchingServiceMoniker);
+		(proffered, errorCode) = this.ResolveProfferingSource(this.profferedServiceIndex, serviceMoniker, consumingAudience, serviceRegistration, matchingServiceMoniker);
 		return proffered is not null;
 	}
 
 	/// <summary>
-	/// Gets the proffering broker for a given service, taking both remote and local services into account,
-	/// while allowing service registrations to be discovered asynchronously.
+	/// Gets the proffering broker for a service, allowing registrations to be discovered asynchronously.
 	/// </summary>
 	/// <param name="serviceMoniker">The sought service.</param>
 	/// <param name="consumingAudience">The audience filter that applies to the <see cref="IServiceBroker"/> that has received the request.</param>
@@ -946,11 +859,11 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 			return (null, MissingBrokeredServiceErrorCode.NotLocallyRegistered);
 		}
 
-		return this.ResolveProfferingSource(this.profferedServiceIndex, serviceMoniker, consumingAudience, availability, result.Value.Registration, result.Value.MatchingMoniker);
+		return this.ResolveProfferingSource(this.profferedServiceIndex, serviceMoniker, consumingAudience, result.Value.Registration, result.Value.MatchingMoniker);
 	}
 
 	/// <summary>
-	/// Gets the proffering broker for a given service, taking both remote and local services into account.
+	/// Gets the proffering broker for a service from the supplied index.
 	/// </summary>
 	/// <param name="profferedServiceIndex">The index to search for the proffering party.</param>
 	/// <param name="serviceMoniker">The sought service.</param>
@@ -976,7 +889,7 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 			return false;
 		}
 
-		(proffered, errorCode) = this.ResolveProfferingSource(profferedServiceIndex, serviceMoniker, consumingAudience, availability, serviceRegistration, matchingServiceMoniker);
+		(proffered, errorCode) = this.ResolveProfferingSource(profferedServiceIndex, serviceMoniker, consumingAudience, serviceRegistration, matchingServiceMoniker);
 		return proffered is not null;
 	}
 
@@ -987,7 +900,6 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 
 	private bool IsRequestDeniedByChaos(ServiceMoniker serviceMoniker, ServiceAudience consumingAudience, bool isRemoteRequest, ChaosBrokeredServiceAvailability availability, out MissingBrokeredServiceErrorCode errorCode)
 	{
-		// DenyRemote is checked later because it only applies to remote fulfillment.
 		if (availability == ChaosBrokeredServiceAvailability.DenyAll ||
 			(availability == ChaosBrokeredServiceAvailability.DenyFromRemote && isRemoteRequest))
 		{
@@ -1004,41 +916,8 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 		return false;
 	}
 
-	private (IProffered? Proffered, MissingBrokeredServiceErrorCode ErrorCode) ResolveProfferingSource(ImmutableDictionary<ServiceSource, ImmutableDictionary<ServiceMoniker, IProffered>> profferedServiceIndex, ServiceMoniker requestedMoniker, ServiceAudience consumingAudience, ChaosBrokeredServiceAvailability availability, ServiceRegistration serviceRegistration, ServiceMoniker matchingServiceMoniker)
+	private (IProffered? Proffered, MissingBrokeredServiceErrorCode ErrorCode) ResolveProfferingSource(ImmutableDictionary<ServiceSource, ImmutableDictionary<ServiceMoniker, IProffered>> profferedServiceIndex, ServiceMoniker requestedMoniker, ServiceAudience consumingAudience, ServiceRegistration serviceRegistration, ServiceMoniker matchingServiceMoniker)
 	{
-		bool anyRemoteSourceExists = false;
-		if (IsLocalConsumer(consumingAudience))
-		{
-			foreach (ServiceSource source in PreferredSourceOrderForRemoteServices)
-			{
-				if (profferedServiceIndex.TryGetValue(source, out ImmutableDictionary<ServiceMoniker, IProffered>? proffersFromSource))
-				{
-					anyRemoteSourceExists = true;
-					if (proffersFromSource.TryGetValue(matchingServiceMoniker, out IProffered? proffered))
-					{
-						if (availability == ChaosBrokeredServiceAvailability.DenyRemote)
-						{
-							if (this.traceSource.Switch.ShouldTrace(TraceEventType.Warning))
-							{
-								this.traceSource.TraceEvent(TraceEventType.Warning, (int)TraceEvents.Request, "Request for \"{0}\" denied for remote fulfillment because of chaos configuration (client: {1}).", requestedMoniker, consumingAudience);
-							}
-
-							return (null, MissingBrokeredServiceErrorCode.ChaosConfigurationDeniedRequest);
-						}
-
-						if (this.traceSource.Switch.ShouldTrace(TraceEventType.Information))
-						{
-							this.traceSource.TraceEvent(TraceEventType.Information, (int)TraceEvents.Request, "Request for \"{0}\": found proffered implementation in {1} (client: {2}).", requestedMoniker, proffered.Source, consumingAudience);
-						}
-
-						return (proffered, MissingBrokeredServiceErrorCode.NoExplanation);
-					}
-				}
-			}
-		}
-
-		// For locally proffered services, we first check that the consuming audience is allowed to see it.
-		// We only reach this far if the requested service was not expected to come from a remote source that we checked above.
 		if (!serviceRegistration.IsExposedTo(consumingAudience))
 		{
 			if (this.traceSource.Switch.ShouldTrace(TraceEventType.Warning))
@@ -1047,14 +926,6 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 			}
 
 			return (null, MissingBrokeredServiceErrorCode.ServiceAudienceMismatch);
-		}
-
-		if (this.IsLocalProfferedServiceBlockedOnExclusiveClient(serviceRegistration, consumingAudience) ||
-			(anyRemoteSourceExists && serviceRegistration.IsExposedLocally && serviceRegistration.IsExposedRemotely))
-		{
-			// We are connected to some remote host (or expect to be soon), and this service is designed to come from at least one kind of remote host.
-			// We therefore block the service from being accessed because we don't want a locally proffered service in this case.
-			return (null, MissingBrokeredServiceErrorCode.LocalServiceHiddenOnRemoteClient);
 		}
 
 		foreach (ServiceSource source in PreferredSourceOrderForLocalServices)
@@ -1073,15 +944,6 @@ public abstract partial class GlobalBrokeredServiceContainer : IBrokeredServiceC
 
 		return (null, MissingBrokeredServiceErrorCode.ServiceFactoryNotProffered);
 	}
-
-	/// <summary>
-	/// Checks whether the given service should be denied from a local source on the basis that it should always come from a Codespace Server.
-	/// </summary>
-	/// <param name="serviceRegistration">The service that might be denied.</param>
-	/// <param name="consumingAudience">The consuming audience.</param>
-	/// <returns><see langword="true"/> if the locally proffered service should *not* be activated; <see langword="false"/> otherwise.</returns>
-	private bool IsLocalProfferedServiceBlockedOnExclusiveClient(ServiceRegistration serviceRegistration, ServiceAudience consumingAudience) =>
-		this.isClientOfExclusiveServer && IsLocalConsumer(consumingAudience) && serviceRegistration.IsExposedTo(ServiceAudience.RemoteExclusiveClient);
 
 	/// <summary>
 	/// Checks the in-memory index of registered services for the registration of a named service, with support for lazy loading via synchronous sources.
