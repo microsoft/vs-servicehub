@@ -107,18 +107,39 @@ const streamsIgnoringErrors = new WeakSet<NodeJS.EventEmitter>()
  * @param stream The stream whose errors should be ignored.
  */
 function ignoreErrorsUntilClosed(stream: NodeJS.EventEmitter): void {
-	// A destroyed stream may still emit an error before it closes, so only a closed stream needs no handler.
-	if ((stream as Partial<Pick<Writable, 'closed'>>).closed || streamsIgnoringErrors.has(stream)) {
+	// A stream reports itself as closed before it emits its queued 'error' and 'close' events,
+	// so only a stream that has already emitted 'close' needs no handler.
+	const closeEmitted = hasEmittedClose(stream)
+	if (closeEmitted || streamsIgnoringErrors.has(stream)) {
 		return
 	}
 
 	streamsIgnoringErrors.add(stream)
 	const ignoreError = () => {}
-	stream.on('error', ignoreError)
-	stream.once('close', () => {
+	const stopIgnoringErrors = () => {
 		streamsIgnoringErrors.delete(stream)
 		stream.off('error', ignoreError)
-	})
+		stream.off('close', stopIgnoringErrors)
+	}
+	stream.on('error', ignoreError)
+	stream.once('close', stopIgnoringErrors)
+
+	if (closeEmitted === undefined && (stream as Partial<Pick<Writable, 'closed'>>).closed) {
+		// We can't tell whether 'close' was already emitted. Errors from shutdown are emitted on the
+		// next tick, before any immediate runs, so handle them until then.
+		setImmediate(stopIgnoringErrors)
+	}
+}
+
+/**
+ * Determines whether a stream has emitted its 'close' event.
+ * @param stream The stream to check.
+ * @returns Whether the stream emitted 'close', or `undefined` if the stream doesn't expose this state.
+ */
+function hasEmittedClose(stream: NodeJS.EventEmitter): boolean | undefined {
+	const states = stream as { _readableState?: { closeEmitted?: unknown }; _writableState?: { closeEmitted?: unknown } }
+	const flags = [states._readableState?.closeEmitted, states._writableState?.closeEmitted].filter((flag): flag is boolean => typeof flag === 'boolean')
+	return flags.length > 0 ? flags.some(flag => flag) : undefined
 }
 
 // https://github.com/microsoft/vscode-languageserver-node/blob/4d7d8f4229a539f36bc28c634470539bcda8b362/jsonrpc/src/node/ril.ts#L48-L72

@@ -327,6 +327,45 @@ describe('ServiceJsonRpcDescriptor', function () {
 		}
 	})
 
+	it.each([
+		['the stream is destroyed with an error', (stream: Duplex) => stream.destroy(new Error('destroyed'))],
+		['ending the stream fails synchronously', (stream: Duplex) => stream.end()],
+	])('handles stream errors queued before disposal when %s', async (_, shutdown) => {
+		const stream = new Duplex({
+			read() {},
+			write(_chunk, _encoding, callback) {
+				callback()
+			},
+			final(callback) {
+				callback(new Error('end failed'))
+			},
+		})
+		const unhandledErrors: unknown[] = []
+		const emit = stream.emit.bind(stream)
+		stream.emit = (event: string | symbol, ...args: any[]) => {
+			if (event === 'error' && stream.listenerCount('error') === 0) {
+				unhandledErrors.push(args[0])
+				return true
+			}
+
+			return emit(event, ...args)
+		}
+		const connection = calcDescriptorUtf8Http.constructRpcConnection(stream)
+		connection.startListening()
+
+		try {
+			// events.once would add an error listener of its own, so observe close directly.
+			const closed = new Promise(resolve => stream.once('close', resolve))
+			shutdown(stream)
+			connection.dispose()
+			await closed
+
+			expect(unhandledErrors).toEqual([])
+		} finally {
+			stream.destroy()
+		}
+	})
+
 	it('does not write to the stream after disposal ends it', async () => {
 		const pipes = FullDuplexStream.CreatePair()
 		const emittedErrors: unknown[] = []
